@@ -28,7 +28,7 @@
     "@cloudscape-design/global-styles": "^1.0.46"
   },
   "dependencies": {
-    "aws-cdk-lib": "^2.239.0",
+    "aws-cdk-lib": "^2.240.0",
     "constructs": "^10.4.2"
   },
   "overrides": {
