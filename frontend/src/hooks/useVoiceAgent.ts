@@ -1,372 +1,257 @@
-import { useState, useRef, useCallback, useEffect } from 'react';
-import audioCaptureProcessorUrl from '../audio-processor.worklet.js?url';
-import {
-  connectToAgent,
-  WebSocketAgentConnection,
-  BidiAudioInputEvent,
-  audioToBase64,
-  base64ToAudioBlob
-} from '../websocket-presigned';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import captureWorkletUrl from '../audio/capture-processor.worklet.js?url';
+import playbackWorkletUrl from '../audio/playback-processor.worklet.js?url';
+import { AgentConnection, AgentEvent, base64ToInt16, connectToAgent, Role } from '../websocket-presigned';
 
-// Set to true to enable verbose audio debug logging in the browser console
-const DEBUG = (import.meta as any).env.VITE_WS_DEBUG === 'true';
-const log = (...args: any[]) => DEBUG && console.log(...args);
+const INPUT_SAMPLE_RATE = 16000; // must match INPUT_SAMPLE_RATE in the agent
+const DEFAULT_OUTPUT_SAMPLE_RATE = 24000; // must match OUTPUT_SAMPLE_RATE in the agent
+const FRAME_SAMPLES = 1024; // 64 ms of audio per WebSocket message
 
 export interface ConversationTurn {
-  role: 'user' | 'assistant';
-  transcript: string;
+  id: string;
+  role: Role;
+  text: string;
   timestamp: Date;
+  final: boolean;
+  interrupted: boolean;
 }
 
-export interface VoiceAgentState {
-  isConnected: boolean;
-  isRecording: boolean;
+export type ConversationStatus = 'idle' | 'connecting' | 'active';
+
+export interface VoiceAgent {
+  status: ConversationStatus;
+  turns: ConversationTurn[];
+  /** The model is producing a response (between response start and stop). */
+  isGenerating: boolean;
+  /** A response started but its transcript has not arrived yet. */
+  awaitingTranscript: boolean;
+  /** Assistant audio is playing. */
   isSpeaking: boolean;
+  /** Short description of tool activity, for example "Using get_weather". */
+  activity: string | null;
+  /** Shown after the agent ends the conversation (for example after "goodbye"). */
+  notice: string | null;
   error: string | null;
-  userTranscript: string;
-  agentTranscript: string;
-  conversationHistory: ConversationTurn[];
-  forceNewBubble: boolean; // Flag to force new bubble after interruption
-}
-
-export interface UseVoiceAgentReturn extends VoiceAgentState {
-  connect: () => Promise<void>;
-  disconnect: () => void;
-  startRecording: () => Promise<void>;
-  stopRecording: () => void;
+  start: () => Promise<void>;
+  stop: () => void;
+  sendText: (text: string) => void;
   clearError: () => void;
+  clearNotice: () => void;
 }
 
-export function useVoiceAgent(): UseVoiceAgentReturn {
-  const [state, setState] = useState<VoiceAgentState>({
-    isConnected: false,
-    isRecording: false,
-    isSpeaking: false,
-    error: null,
-    userTranscript: '',
-    agentTranscript: '',
-    conversationHistory: [],
-    forceNewBubble: false
-  });
+interface AudioResources {
+  stream: MediaStream;
+  captureContext: AudioContext;
+  playbackContext: AudioContext;
+  playbackNode: AudioWorkletNode;
+}
 
-  const connectionRef = useRef<WebSocketAgentConnection | null>(null);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const recordingAudioContextRef = useRef<AudioContext | null>(null);
-  const playbackAudioContextRef = useRef<AudioContext | null>(null);
-  const audioQueueRef = useRef<AudioBuffer[]>([]);
-  const isPlayingRef = useRef(false);
+async function createPlayback(sampleRate: number, onPlaying: (playing: boolean) => void) {
+  const context = new AudioContext({ sampleRate });
+  await context.audioWorklet.addModule(playbackWorkletUrl);
+  const node = new AudioWorkletNode(context, 'playback-processor');
+  node.port.onmessage = (event) => {
+    if (event.data?.type === 'playing') onPlaying(event.data.playing);
+  };
+  node.connect(context.destination);
+  return { context, node };
+}
 
-  // Connect to WebSocket
-  const connect = useCallback(async () => {
-    try {
-      setState(prev => ({ ...prev, error: null }));
+export function useVoiceAgent(): VoiceAgent {
+  const [status, setStatus] = useState<ConversationStatus>('idle');
+  const [turns, setTurns] = useState<ConversationTurn[]>([]);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [awaitingTranscript, setAwaitingTranscript] = useState(false);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const [activity, setActivity] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-      const connection = await connectToAgent({
-        onAudioChunk: async (audio: string, format: string, sampleRate: number) => {
-          // Queue audio for playback
-          await queueAudio(audio, format, sampleRate);
-        },
-        onTranscript: (text: string, isFinal: boolean, role: 'assistant' | 'user') => {
-          if (role === 'assistant') {
-            setState(prev => {
-              const newState = { ...prev };
-              const history = [...prev.conversationHistory];
-              const lastEntry = history.length > 0 ? history[history.length - 1] : null;
+  const connectionRef = useRef<AgentConnection | null>(null);
+  const audioRef = useRef<AudioResources | null>(null);
 
-              if (isFinal && text) {
-                // Final sentence - append to existing assistant bubble or create new one
-                const shouldAppend = lastEntry && 
-                                    lastEntry.role === 'assistant' && 
-                                    !prev.forceNewBubble;
-                
-                if (shouldAppend) {
-                  // Append to existing assistant bubble with space separator
-                  const separator = lastEntry.transcript.length > 0 ? ' ' : '';
-                  history[history.length - 1] = {
-                    ...lastEntry,
-                    transcript: lastEntry.transcript + separator + text,
-                  };
-                } else {
-                  // Create new assistant bubble
-                  history.push({ role: 'assistant', transcript: text, timestamp: new Date() });
-                  newState.forceNewBubble = false; // Reset flag after creating new bubble
-                }
-                newState.conversationHistory = history;
-                newState.agentTranscript = '';
-                newState.isSpeaking = false;
-              } else {
-                // Partial transcript - accumulate in agentTranscript
-                newState.agentTranscript = prev.agentTranscript + text;
-                newState.isSpeaking = true;
-              }
-
-              return newState;
-            });
-          } else {
-            setState(prev => {
-              const newState = {
-                ...prev,
-                userTranscript: isFinal ? text : prev.userTranscript + text
-              };
-
-              // When user transcript is final, add to history
-              if (isFinal && text) {
-                newState.conversationHistory = [
-                  ...prev.conversationHistory,
-                  { role: 'user', transcript: text, timestamp: new Date() }
-                ];
-                newState.userTranscript = ''; // Clear current transcript
-              }
-
-              return newState;
-            });
-          }
-        },
-        onInterruption: (reason: string) => {
-          console.log('Interrupted:', reason);
-          // Clear audio queue on interruption
-          audioQueueRef.current = [];
-          isPlayingRef.current = false;
-          
-          // Set flag to force next assistant response into a new bubble
-          setState(prev => ({ 
-            ...prev, 
-            isSpeaking: false, 
-            agentTranscript: '',
-            forceNewBubble: true 
-          }));
-        },
-        onError: (error: string) => {
-          setState(prev => ({ ...prev, error }));
-        },
-        onConnected: () => {
-          setState(prev => ({ ...prev, isConnected: true, error: null }));
-        },
-        onDisconnected: () => {
-          setState(prev => ({ ...prev, isConnected: false, isRecording: false, isSpeaking: false }));
-        }
-      });
-
-      connectionRef.current = connection;
-    } catch (error: any) {
-      setState(prev => ({ ...prev, error: error.message }));
-    }
+  const releaseAudio = useCallback(() => {
+    const audio = audioRef.current;
+    audioRef.current = null;
+    if (!audio) return;
+    audio.stream.getTracks().forEach((track) => track.stop());
+    void audio.captureContext.close();
+    void audio.playbackContext.close();
   }, []);
 
-  // Disconnect from WebSocket
-  const disconnect = useCallback(() => {
-    // Stop recording
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    }
-    
-    // Close WebSocket
-    if (connectionRef.current) {
-      connectionRef.current.close();
-      connectionRef.current = null;
-    }
-    
-    // Clear audio queue and stop playback immediately
-    audioQueueRef.current = [];
-    isPlayingRef.current = false;
-    
-    // Close audio contexts to stop any ongoing playback
-    if (recordingAudioContextRef.current && recordingAudioContextRef.current.state !== 'closed') {
-      recordingAudioContextRef.current.close();
-    }
-    if (playbackAudioContextRef.current && playbackAudioContextRef.current.state !== 'closed') {
-      playbackAudioContextRef.current.close();
-    }
-    
-    setState({
-      isConnected: false,
-      isRecording: false,
-      isSpeaking: false,
-      error: null,
-      userTranscript: '',
-      agentTranscript: '',
-      conversationHistory: [],
-      forceNewBubble: false
+  const resetActivity = useCallback(() => {
+    setIsGenerating(false);
+    setAwaitingTranscript(false);
+    setIsSpeaking(false);
+    setActivity(null);
+  }, []);
+
+  const stop = useCallback(() => {
+    const connection = connectionRef.current;
+    connectionRef.current = null;
+    connection?.close();
+    releaseAudio();
+    resetActivity();
+    setStatus('idle');
+  }, [releaseAudio, resetActivity]);
+
+  const upsertTurn = useCallback((id: string, role: Role, update: (turn: ConversationTurn) => ConversationTurn) => {
+    setTurns((previous) => {
+      const index = previous.findIndex((turn) => turn.id === id);
+      if (index === -1) {
+        const turn: ConversationTurn = { id, role, text: '', timestamp: new Date(), final: false, interrupted: false };
+        return [...previous, update(turn)];
+      }
+      const next = [...previous];
+      next[index] = update(next[index]);
+      return next;
     });
   }, []);
 
-  // Start recording audio
-  const startRecording = useCallback(async () => {
+  const playAudio = useCallback(async (base64: string, sampleRate: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (audio.playbackContext.sampleRate !== sampleRate) {
+      // The agent changed its output rate: rebuild playback at the new rate.
+      void audio.playbackContext.close();
+      const playback = await createPlayback(sampleRate, setIsSpeaking);
+      audio.playbackContext = playback.context;
+      audio.playbackNode = playback.node;
+    }
+    const pcm = base64ToInt16(base64);
+    audio.playbackNode.port.postMessage(pcm.buffer, [pcm.buffer]);
+  }, []);
+
+  const handleEvent = useCallback(
+    (event: AgentEvent) => {
+      switch (event.type) {
+        case 'bidi_audio_delta':
+          void playAudio(event.audio, event.sample_rate);
+          break;
+        case 'bidi_transcript_delta':
+          if (event.role === 'assistant') {
+            setActivity(null);
+            setAwaitingTranscript(false);
+          }
+          upsertTurn(event.content_id, event.role, (turn) => ({ ...turn, text: turn.text + event.delta }));
+          break;
+        case 'bidi_transcript_block':
+          upsertTurn(event.content_id, event.role, (turn) => ({ ...turn, text: event.transcript, final: true }));
+          break;
+        case 'bidi_barge_in':
+          // The user started talking: stop assistant speech immediately.
+          audioRef.current?.playbackNode.port.postMessage({ type: 'clear' });
+          setAwaitingTranscript(false);
+          setTurns((previous) => {
+            const last = previous[previous.length - 1];
+            if (!last || last.role !== 'assistant') return previous;
+            return [...previous.slice(0, -1), { ...last, interrupted: true, final: true }];
+          });
+          break;
+        case 'bidi_response_start':
+          setIsGenerating(true);
+          setAwaitingTranscript(true);
+          break;
+        case 'bidi_response_stop':
+          setIsGenerating(false);
+          setAwaitingTranscript(false);
+          setActivity(null);
+          break;
+        case 'bidi_tool_use_blocks':
+          setActivity(`Using ${event.tools.join(', ')}`);
+          break;
+        case 'bidi_connection_stop':
+          setNotice('The assistant ended the conversation.');
+          break;
+        default:
+          break;
+      }
+    },
+    [playAudio, upsertTurn],
+  );
+
+  const start = useCallback(async () => {
+    if (connectionRef.current) return;
+    setError(null);
+    setNotice(null);
+    setTurns([]);
+    setStatus('connecting');
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ 
-        audio: {
-          channelCount: 1,
-          sampleRate: 16000,
-          echoCancellation: true,
-          noiseSuppression: true
-        }
+      // 1. Microphone. Echo cancellation keeps the agent from hearing its own voice.
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
-      
-      // Create AudioContext for PCM conversion (separate from playback)
-      const audioContext = new AudioContext({ sampleRate: 16000 });
-      recordingAudioContextRef.current = audioContext;
-      
-      // Load AudioWorklet module
-      log('[Audio] Loading worklet from:', audioCaptureProcessorUrl);
-      await audioContext.audioWorklet.addModule(audioCaptureProcessorUrl);
-      log('[Audio] Worklet loaded, AudioContext state:', audioContext.state);
-      
-      const source = audioContext.createMediaStreamSource(stream);
-      const workletNode = new AudioWorkletNode(audioContext, 'audio-capture-processor');
-      log('[Audio] WorkletNode created');
-
-      // Handle messages from the worklet
-      workletNode.port.onmessage = (event) => {
-        if (!connectionRef.current?.isConnected()) return;
-        
-        if (event.data.type === 'audio') {
-          const pcmData = event.data.data as Int16Array;
-          
-          // Convert to base64
-          const base64Audio = btoa(
-            String.fromCharCode(...new Uint8Array(pcmData.buffer))
-          );
-
-          const audioEvent: BidiAudioInputEvent = {
-            type: 'bidi_audio_input',
-            audio: base64Audio,
-            format: 'pcm',
-            sample_rate: 16000,
-            channels: 1
-          };
-
-          connectionRef.current.send(audioEvent);
-        }
+      // 2. Audio graph. Capture runs at the device rate (Firefox-safe) and resamples in the worklet.
+      const captureContext = new AudioContext();
+      await captureContext.audioWorklet.addModule(captureWorkletUrl);
+      const playback = await createPlayback(DEFAULT_OUTPUT_SAMPLE_RATE, setIsSpeaking);
+      audioRef.current = {
+        stream,
+        captureContext,
+        playbackContext: playback.context,
+        playbackNode: playback.node,
       };
 
-      source.connect(workletNode);
-      workletNode.connect(audioContext.destination);
-
-      // Store references for cleanup
-      mediaRecorderRef.current = { 
-        stop: () => {
-          workletNode.disconnect();
-          source.disconnect();
-          audioContext.close();
-          stream.getTracks().forEach(track => track.stop());
+      // 3. WebSocket to the agent.
+      const connection = await connectToAgent({
+        onEvent: handleEvent,
+        onClose: (event) => {
+          if (connectionRef.current && event.code !== 1000) {
+            setError(`The connection to the voice agent closed unexpectedly (code ${event.code}).`);
+          }
+          connectionRef.current = null;
+          releaseAudio();
+          resetActivity();
+          setStatus('idle');
         },
-        state: 'recording',
-        stream
-      } as any;
+      });
+      if (!audioRef.current) {
+        connection.close(); // stopped while connecting
+        return;
+      }
+      connectionRef.current = connection;
 
-      setState(prev => ({ ...prev, isRecording: true, userTranscript: '' }));
-    } catch (error: any) {
-      setState(prev => ({ ...prev, error: `Microphone error: ${error.message}` }));
+      // 4. Stream microphone frames once the socket is open.
+      const captureNode = new AudioWorkletNode(captureContext, 'capture-processor', {
+        processorOptions: { targetSampleRate: INPUT_SAMPLE_RATE, frameSamples: FRAME_SAMPLES },
+      });
+      captureNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => connection.sendAudio(event.data);
+      captureContext.createMediaStreamSource(stream).connect(captureNode);
+      setStatus('active');
+    } catch (cause) {
+      stop();
+      const message = cause instanceof Error ? cause.message : String(cause);
+      setError(message.includes('Permission') ? 'Allow microphone access to talk to the assistant.' : message);
     }
+  }, [handleEvent, releaseAudio, resetActivity, stop]);
+
+  const sendText = useCallback((text: string) => {
+    const connection = connectionRef.current;
+    if (!connection?.isOpen()) return;
+    connection.sendText(text);
+    const id = `text-${crypto.randomUUID()}`;
+    setTurns((previous) => [
+      ...previous,
+      { id, role: 'user', text, timestamp: new Date(), final: true, interrupted: false },
+    ]);
   }, []);
 
-  // Stop recording audio
-  const stopRecording = useCallback(() => {
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-      mediaRecorderRef.current.stream.getTracks().forEach(track => track.stop());
-      setState(prev => ({ ...prev, isRecording: false }));
-    }
-  }, []);
-
-  // Queue audio for playback
-  const queueAudio = async (base64Audio: string, format: string, sampleRate: number) => {
-    try {
-      if (!playbackAudioContextRef.current || playbackAudioContextRef.current.state === 'closed') {
-        playbackAudioContextRef.current = new AudioContext({ sampleRate });
-      }
-
-      let audioBuffer: AudioBuffer;
-
-      if (format === 'pcm') {
-        // Decode base64 to raw PCM bytes
-        const binaryString = atob(base64Audio);
-        const bytes = new Uint8Array(binaryString.length);
-        for (let i = 0; i < binaryString.length; i++) {
-          bytes[i] = binaryString.charCodeAt(i);
-        }
-
-        // Convert Int16 PCM to Float32 for AudioBuffer
-        const pcmData = new Int16Array(bytes.buffer);
-        const floatData = new Float32Array(pcmData.length);
-        for (let i = 0; i < pcmData.length; i++) {
-          floatData[i] = pcmData[i] / (pcmData[i] < 0 ? 0x8000 : 0x7FFF);
-        }
-
-        // Create AudioBuffer from PCM data
-        audioBuffer = playbackAudioContextRef.current.createBuffer(1, floatData.length, sampleRate);
-        audioBuffer.getChannelData(0).set(floatData);
-      } else {
-        // For encoded formats (mp3, webm, etc.), use decodeAudioData
-        const audioBlob = base64ToAudioBlob(base64Audio, `audio/${format}`);
-        const arrayBuffer = await audioBlob.arrayBuffer();
-        audioBuffer = await playbackAudioContextRef.current.decodeAudioData(arrayBuffer);
-      }
-
-      audioQueueRef.current.push(audioBuffer);
-
-      if (!isPlayingRef.current) {
-        playNextAudio();
-      }
-    } catch (error) {
-      console.error('Error queuing audio:', error);
-    }
-  };
-
-  // Play next audio in queue
-  const playNextAudio = () => {
-    if (audioQueueRef.current.length === 0) {
-      isPlayingRef.current = false;
-      setState(prev => ({ ...prev, isSpeaking: false }));
-      return;
-    }
-
-    if (!playbackAudioContextRef.current || playbackAudioContextRef.current.state === 'closed') {
-      console.warn('Playback AudioContext is closed, skipping audio playback');
-      audioQueueRef.current = [];
-      isPlayingRef.current = false;
-      setState(prev => ({ ...prev, isSpeaking: false }));
-      return;
-    }
-
-    isPlayingRef.current = true;
-    setState(prev => ({ ...prev, isSpeaking: true }));
-
-    const audioBuffer = audioQueueRef.current.shift()!;
-    const source = playbackAudioContextRef.current.createBufferSource();
-    source.buffer = audioBuffer;
-    source.connect(playbackAudioContextRef.current.destination);
-
-    source.onended = () => {
-      playNextAudio();
-    };
-
-    source.start();
-  };
-
-  const clearError = useCallback(() => {
-    setState(prev => ({ ...prev, error: null }));
-  }, []);
-
-  // Cleanup on unmount
-  useEffect(() => {
-    return () => {
-      disconnect();
-      if (recordingAudioContextRef.current) {
-        recordingAudioContextRef.current.close();
-      }
-      if (playbackAudioContextRef.current) {
-        playbackAudioContextRef.current.close();
-      }
-    };
-  }, [disconnect]);
+  // Release the microphone and socket when the component unmounts.
+  useEffect(() => stop, [stop]);
 
   return {
-    ...state,
-    connect,
-    disconnect,
-    startRecording,
-    stopRecording,
-    clearError
+    status,
+    turns,
+    isGenerating,
+    awaitingTranscript,
+    isSpeaking,
+    activity,
+    notice,
+    error,
+    start,
+    stop,
+    sendText,
+    clearError: useCallback(() => setError(null), []),
+    clearNotice: useCallback(() => setNotice(null), []),
   };
 }

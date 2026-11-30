@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Voice Agent Debug Console</title>
+    <link rel="icon" type="image/x-icon" href="/src/favicon.ico">
     <style>
         * {
             margin: 0;
@@ -286,7 +287,7 @@
                         This debug console connects directly to a local agent.<br>
                         For production, use the deployed React frontend.
                     </div>
-                    <input type="text" id="wsUrl" class="config-input" value="ws://localhost:8080/ws" placeholder="WebSocket URL" style="margin-bottom: 0;">
+                    <input type="text" id="wsUrl" class="config-input" value="" placeholder="WebSocket URL" style="margin-bottom: 0;">
                 </div>
                 
                 <!-- Step 2: Connect -->
@@ -313,6 +314,7 @@
                         <button id="recordBtn" onclick="startRecording()" disabled>🎤 Click to Speak</button>
                         <button id="stopBtn" class="danger" onclick="stopRecording()" disabled>⏹️ Stop</button>
                     </div>
+                    <input type="text" id="textInput" class="config-input" placeholder="Type a message and press Enter" onkeydown="if (event.key === 'Enter') sendText()" style="margin-top: 8px;">
                 </div>
             </div>
             
@@ -322,22 +324,22 @@
                 <div style="background: #2d2d30; padding: 10px; border-radius: 4px; font-size: 10px; color: #888; line-height: 1.6;">
                     <div style="color: #4ec9b0; font-weight: 600; margin-bottom: 5px;">Debug Console (This Page)</div>
                     <div style="margin-bottom: 8px;">
-                        Connects directly to a local agent via <code style="color: #ce9178;">ws://localhost:8080/ws</code>.<br>
+                        Connects to the local agent through the Vite proxy (<code style="color: #ce9178;">/api/ws</code> &rarr; <code style="color: #ce9178;">localhost:8080/ws</code>).<br>
                         No authentication needed. For local development and debugging only.
                     </div>
                     
                     <div style="color: #569cd6; font-weight: 600; margin-bottom: 5px;">Production (React Frontend)</div>
                     <div style="margin-bottom: 8px;">
                         1. Cognito Identity Pool provides AWS credentials<br>
-                        2. <code style="color: #ce9178;">@aws-sdk/signature-v4</code> generates SigV4 presigned URL<br>
+                        2. <code style="color: #ce9178;">@smithy/signature-v4</code> generates SigV4 presigned URL<br>
                         3. Browser connects via <code style="color: #ce9178;">wss://</code> with auth in query params
                     </div>
                     
                     <div style="color: #dcdcaa; font-weight: 600; margin-bottom: 5px;">Usage</div>
                     <div>
-                        1. Start agent: <code style="color: #ce9178;">cd agent && python strands_agent.py</code><br>
+                        1. Run <code style="color: #ce9178;">dev-local</code> (starts the agent and Vite)<br>
                         2. Open this page in browser<br>
-                        3. Click Connect, then Click to Speak
+                        3. Click Connect, then Click to Speak or type a message
                     </div>
                 </div>
             </div>
@@ -395,7 +397,7 @@
             <div class="section">
                 <div class="section-title">Audio Stats</div>
                 <div class="metric-card">
-                    <div class="metric-label">Queue Size</div>
+                    <div class="metric-label">Audio Chunks Received</div>
                     <div class="metric-value large" id="queueSize">0</div>
                 </div>
                 <div class="metric-card">
@@ -426,8 +428,6 @@
         // State
         let ws = null;
         let audioContext = null;
-        let audioQueue = [];
-        let isPlaying = false;
         let autoScroll = true;
         let activeFilters = new Set(['SYSTEM', 'WEBSOCKET', 'AUDIO', 'TRANSCRIPT', 'SPEAKING', 'USAGE', 'TOOL', 'ERROR']);
         
@@ -438,6 +438,7 @@
             bytesSent: 0,
             bytesReceived: 0,
             sampleRate: null,
+            audioChunks: 0,
             inputTokens: 0,
             outputTokens: 0,
             totalTokens: 0
@@ -490,7 +491,7 @@
             document.getElementById('msgReceived').textContent = metrics.messagesReceived;
             document.getElementById('dataSent').textContent = (metrics.bytesSent / 1024).toFixed(2) + ' KB';
             document.getElementById('dataReceived').textContent = (metrics.bytesReceived / 1024).toFixed(2) + ' KB';
-            document.getElementById('queueSize').textContent = audioQueue.length;
+            document.getElementById('queueSize').textContent = metrics.audioChunks;
             document.getElementById('sampleRate').textContent = metrics.sampleRate ? `${metrics.sampleRate} Hz` : '--';
             document.getElementById('inputTokens').textContent = metrics.inputTokens;
             document.getElementById('outputTokens').textContent = metrics.outputTokens;
@@ -548,134 +549,127 @@
                 ws.close();
                 ws = null;
             }
-            audioQueue = [];
-            isPlaying = false;
+            stopRecording();
+            if (audioContext) { audioContext.close(); audioContext = null; playbackNode = null; }
             updateMetrics();
         }
 
-        // Message handling
+        // Message handling (Strands Bidi events, see agent/strands_agent.py)
+        const transcriptBuffers = {};
+
         function handleMessage(data) {
             const type = data.type || 'UNKNOWN';
-            
-            switch (type) {
-                case 'bidi_audio_stream':
-                    logEvent('AUDIO_STREAM', 'info', `Audio chunk received (${data.format}, ${data.sample_rate}Hz)`);
-                    queueAudio(data.audio, data.format, data.sample_rate);
-                    break;
-                    
-                case 'bidi_transcript_stream':
-                    const role = data.role === 'assistant' ? 'Agent' : 'User';
-                    logEvent('TRANSCRIPT', 'success', `${role}: ${data.text}`, { is_final: data.is_final });
-                    if (data.is_final) {
-                        addTranscript(role, data.text);
-                    }
-                    break;
-                    
-                case 'bidi_interruption':
-                    logEvent('INTERRUPTION', 'warning', `Interrupted: ${data.reason}`);
-                    audioQueue = [];
-                    isPlaying = false;
-                    updateMetrics();
-                    break;
 
-                case 'bidi_error':
-                    logEvent('ERROR', 'error', data.message, data);
+            switch (type) {
+                case 'bidi_audio_delta':
+                    metrics.audioChunks++;
+                    metrics.sampleRate = data.sample_rate;
+                    updateMetrics();
+                    playAudio(data.audio, data.sample_rate);
                     break;
-                    
-                case 'tool_use_stream':
-                    logEvent('TOOL_USE', 'info', `Tool: ${data.current_tool_use?.name}`, data.current_tool_use);
+                case 'bidi_audio_start':
+                case 'bidi_audio_stop':
+                    logEvent('AUDIO', 'info', type.replace('bidi_', ''), { content_id: data.content_id });
                     break;
-                    
+                case 'bidi_transcript_delta':
+                    transcriptBuffers[data.content_id] = (transcriptBuffers[data.content_id] || '') + data.delta;
+                    logEvent('TRANSCRIPT_DELTA', 'info', `${data.role}: ${data.delta}`);
+                    break;
+                case 'bidi_transcript_block':
+                    delete transcriptBuffers[data.content_id];
+                    logEvent('TRANSCRIPT', 'success', `${data.role}: ${data.transcript}`);
+                    addTranscript(data.role === 'assistant' ? 'Agent' : 'User', data.transcript);
+                    break;
+                case 'bidi_barge_in':
+                    logEvent('SPEAKING_BARGE_IN', 'warning', 'User interrupted the assistant; playback cleared');
+                    if (playbackNode) playbackNode.port.postMessage({ type: 'clear' });
+                    break;
+                case 'bidi_tool_use_blocks':
+                    logEvent('TOOL_USE', 'info', `Tools: ${(data.tools || []).join(', ')}`, data);
+                    break;
+                case 'bidi_usage': {
+                    // Each usage event adds to the running totals.
+                    const inputTokens = Number(data.input_tokens) || 0;
+                    const outputTokens = Number(data.output_tokens) || 0;
+                    metrics.inputTokens += inputTokens;
+                    metrics.outputTokens += outputTokens;
+                    metrics.totalTokens += Number(data.total_tokens) || 0;
+                    updateMetrics();
+                    logEvent('USAGE', 'info', `Tokens: +${inputTokens} in, +${outputTokens} out`, data);
+                    break;
+                }
                 case 'bidi_connection_start':
-                case 'bidi_response_start':
-                case 'bidi_usage':
-                    // Track token usage - tokens are at top level of data object
-                    if (type === 'bidi_usage') {
-                        const inputTokens = data.inputTokens || 0;
-                        const outputTokens = data.outputTokens || 0;
-                        
-                        metrics.inputTokens += inputTokens;
-                        metrics.outputTokens += outputTokens;
-                        metrics.totalTokens = metrics.inputTokens + metrics.outputTokens;
-                        updateMetrics();
-                        
-                        // Sanitize values to prevent format string injection
-                        const safeInputTokens = Number(inputTokens) || 0;
-                        const safeOutputTokens = Number(outputTokens) || 0;
-                        const safeTotalTokens = Number(data.totalTokens) || 0;
-                        logEvent('USAGE', 'info', `Tokens: +${safeInputTokens} in, +${safeOutputTokens} out (total: ${safeTotalTokens})`, data);
-                    }
-                    // Silent events, just log to console
-                    console.log(type, data);
+                case 'bidi_connection_restart':
+                case 'bidi_connection_warning':
+                case 'bidi_connection_stop':
+                    logEvent('WEBSOCKET_' + type.replace('bidi_connection_', '').toUpperCase(), 'info', type, data);
                     break;
-                    
+                case 'bidi_response_start':
+                case 'bidi_response_stop':
+                case 'bidi_transcript_start':
+                case 'bidi_transcript_stop':
+                    logEvent('SYSTEM_' + type.replace('bidi_', '').toUpperCase(), 'info', type, data);
+                    break;
                 default:
                     logEvent(type, 'info', 'Event received', data);
             }
         }
 
-        // Recording
+        function sendMessage(message) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            const text = JSON.stringify(message);
+            ws.send(text);
+            metrics.messagesSent++;
+            metrics.bytesSent += text.length;
+            updateMetrics();
+        }
+
+        function sendText() {
+            const input = document.getElementById('textInput');
+            const text = input.value.trim();
+            if (!text) return;
+            sendMessage({ type: 'text', text });
+            logEvent('TRANSCRIPT_TEXT', 'info', `User (typed): ${text}`);
+            addTranscript('User', text);
+            input.value = '';
+        }
+
+        function arrayBufferToBase64(buffer) {
+            const bytes = new Uint8Array(buffer);
+            let binary = '';
+            for (let i = 0; i < bytes.length; i += 0x8000) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+            }
+            return btoa(binary);
+        }
+
+        // Recording: same capture worklet as the app (native rate, resampled to 16 kHz)
         let mediaRecorder = null;
-        let recordingContext = null;
-        let workletNode = null;
 
         async function startRecording() {
             try {
-                const stream = await navigator.mediaDevices.getUserMedia({ 
-                    audio: {
-                        channelCount: 1,
-                        sampleRate: 16000,
-                        echoCancellation: true,
-                        noiseSuppression: true
-                    }
+                const stream = await navigator.mediaDevices.getUserMedia({
+                    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
                 });
-
-                recordingContext = new AudioContext({ sampleRate: 16000 });
+                const recordingContext = new AudioContext();
+                await recordingContext.audioWorklet.addModule('/src/audio/capture-processor.worklet.js');
                 const source = recordingContext.createMediaStreamSource(stream);
-                const processor = recordingContext.createScriptProcessor(4096, 1, 1);
-                
-                source.connect(processor);
-                processor.connect(recordingContext.destination);
-                
-                processor.onaudioprocess = (e) => {
-                    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-                    
-                    const inputData = e.inputBuffer.getChannelData(0);
-                    const pcmData = new Int16Array(inputData.length);
-                    
-                    for (let i = 0; i < inputData.length; i++) {
-                        const s = Math.max(-1, Math.min(1, inputData[i]));
-                        pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-                    }
-                    
-                    const base64Audio = btoa(String.fromCharCode(...new Uint8Array(pcmData.buffer)));
-                    
-                    const message = JSON.stringify({
-                        type: 'bidi_audio_input',
-                        audio: base64Audio,
-                        format: 'pcm',
-                        sample_rate: 16000,
-                        channels: 1
-                    });
-                    
-                    ws.send(message);
-                    metrics.messagesSent++;
-                    metrics.bytesSent += message.length;
-                    updateMetrics();
-                };
+                const node = new AudioWorkletNode(recordingContext, 'capture-processor', {
+                    processorOptions: { targetSampleRate: 16000, frameSamples: 1024 }
+                });
+                node.port.onmessage = (event) => sendMessage({ type: 'audio', audio: arrayBufferToBase64(event.data) });
+                source.connect(node);
 
-                mediaRecorder = { 
+                mediaRecorder = {
                     stop: () => {
-                        processor.disconnect();
                         source.disconnect();
                         recordingContext.close();
                         stream.getTracks().forEach(track => track.stop());
-                    },
-                    stream
+                    }
                 };
-                
+
                 updateStatus('recording');
-                logEvent('SPEAKING', 'info', 'Speaking started (PCM 16kHz mono)');
+                logEvent('SPEAKING', 'info', `Speaking started (device ${recordingContext.sampleRate} Hz, sent as PCM 16 kHz mono)`);
                 document.getElementById('recordBtn').disabled = true;
                 document.getElementById('stopBtn').disabled = false;
             } catch (error) {
@@ -694,69 +688,31 @@
             document.getElementById('stopBtn').disabled = true;
         }
 
-        // Audio playback
-        async function queueAudio(base64Audio, format, sampleRate) {
+        // Playback: same ring-buffer worklet as the app, cleared on barge-in
+        let playbackNode = null;
+
+        async function playAudio(base64Audio, sampleRate) {
             try {
-                if (!audioContext || audioContext.state === 'closed') {
+                if (!audioContext || audioContext.state === 'closed' || audioContext.sampleRate !== sampleRate) {
+                    if (audioContext) audioContext.close();
                     audioContext = new AudioContext({ sampleRate });
-                    metrics.sampleRate = sampleRate;
-                    updateMetrics();
+                    await audioContext.audioWorklet.addModule('/src/audio/playback-processor.worklet.js');
+                    playbackNode = new AudioWorkletNode(audioContext, 'playback-processor');
+                    playbackNode.port.onmessage = (event) => {
+                        if (event.data && event.data.type === 'playing') {
+                            updateStatus(event.data.playing ? 'speaking' : (mediaRecorder ? 'recording' : 'connected'));
+                        }
+                    };
+                    playbackNode.connect(audioContext.destination);
                 }
-                
-                const binaryString = atob(base64Audio);
-                const bytes = new Uint8Array(binaryString.length);
-                for (let i = 0; i < binaryString.length; i++) {
-                    bytes[i] = binaryString.charCodeAt(i);
-                }
-                
-                let audioBuffer;
-                if (format === 'pcm') {
-                    const pcmData = new Int16Array(bytes.buffer);
-                    const floatData = new Float32Array(pcmData.length);
-                    for (let i = 0; i < pcmData.length; i++) {
-                        floatData[i] = pcmData[i] / (pcmData[i] < 0 ? 0x8000 : 0x7FFF);
-                    }
-                    audioBuffer = audioContext.createBuffer(1, floatData.length, sampleRate);
-                    audioBuffer.getChannelData(0).set(floatData);
-                } else {
-                    const audioBlob = new Blob([bytes], { type: `audio/${format}` });
-                    const arrayBuffer = await audioBlob.arrayBuffer();
-                    audioBuffer = await audioContext.decodeAudioData(arrayBuffer);
-                }
-                
-                audioQueue.push(audioBuffer);
-                updateMetrics();
-                
-                if (!isPlaying) {
-                    playNextAudio();
-                }
+                const binary = atob(base64Audio);
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                playbackNode.port.postMessage(bytes.buffer, [bytes.buffer]);
             } catch (error) {
-                logEvent('AUDIO_ERROR', 'error', 'Failed to queue audio', { error: error.message });
+                logEvent('AUDIO_ERROR', 'error', 'Failed to play audio', { error: error.message });
             }
         }
-
-        function playNextAudio() {
-            if (audioQueue.length === 0) {
-                isPlaying = false;
-                updateMetrics();
-                return;
-            }
-            
-            isPlaying = true;
-            updateStatus('speaking');
-            const audioBuffer = audioQueue.shift();
-            const source = audioContext.createBufferSource();
-            source.buffer = audioBuffer;
-            source.connect(audioContext.destination);
-            
-            source.onended = () => {
-                playNextAudio();
-            };
-            
-            source.start();
-            updateMetrics();
-        }
-
         // UI helpers
         function updateStatus(status) {
             const badge = document.getElementById('statusBadge');
@@ -887,7 +843,8 @@
 
         // Initialize
         logEvent('SYSTEM', 'info', 'Debug console ready.');
-        logEvent('SYSTEM', 'info', '💡 Start your local agent (python strands_agent.py), then click Connect.');
+        document.getElementById('wsUrl').value = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`;
+        logEvent('SYSTEM', 'info', '💡 Run dev-local, then click Connect. Speak, or type a message to send text.');
     </script>
 </body>
 </html>

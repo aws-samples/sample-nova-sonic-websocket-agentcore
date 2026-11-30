@@ -1,19 +1,20 @@
 # Deployment Guide
 
-This guide covers manual deployment, updating the agent, and advanced deployment scenarios.
+This guide covers manual deployment, updating the agent, upgrading from the container-based version, and cleanup.
 
 ## Table of Contents
 
 - [Quick Deployment](#quick-deployment)
+- [How the Agent Is Packaged](#how-the-agent-is-packaged)
 - [Manual Deployment](#manual-deployment)
 - [Updating the Agent](#updating-the-agent)
+- [Upgrading from the Container-Based Version](#upgrading-from-the-container-based-version)
 - [Deployment Troubleshooting](#deployment-troubleshooting)
+- [Cleanup](#cleanup)
 
 ---
 
 ## Quick Deployment
-
-For most users, the automated deployment script is recommended:
 
 **Windows (PowerShell):**
 ```powershell
@@ -26,248 +27,170 @@ chmod +x deploy-all.sh scripts/build-frontend.sh
 ./deploy-all.sh
 ```
 
-**Time:** ~10 minutes (includes container build for WebSocket support)
+**Time:** about 5 minutes for a first deployment. Most of it is CloudFront; the agent itself deploys in under a minute.
+
+---
+
+## How the Agent Is Packaged
+
+The agent uses AgentCore Runtime **direct code deployment**: a zip with the code and its dependencies runs on the managed Python 3.13 runtime (Amazon Linux 2023, arm64). There is no Dockerfile, container registry, or build pipeline.
+
+`scripts/package_agent.py` builds the zip. CDK runs it automatically while synthesizing the runtime stack, so `cdk deploy` is all you need. It:
+
+1. Installs `agent/requirements.txt` as arm64 Linux wheels with `uv pip install --python-platform aarch64-manylinux2014 --only-binary :all:`. This works on Windows, macOS, and Linux without Docker.
+2. Adds `agent/strands_agent.py` at the root of the zip. It's the runtime entry point.
+3. Writes POSIX permissions into the zip (644 for files, 755 for directories and native libraries). AgentCore can't read files that a Windows zip tool leaves without permissions.
+4. Uses fixed timestamps, so the same inputs always produce the same zip.
+
+The package is about 44 MB zipped and 113 MB unzipped; the AgentCore limits are 250 MB and 750 MB. CDK rebuilds and redeploys it only when files in `agent/` change.
+
+To build the zip by hand, for example to inspect it:
+
+```bash
+uv run --no-project python scripts/package_agent.py agent/dist/deployment_package.zip
+```
 
 ---
 
 ## Manual Deployment
 
-If you prefer to deploy stacks individually or need more control:
-
 ### Prerequisites
 
 - AWS CLI v2.31.13 or later
 - Node.js 22+
+- [uv](https://docs.astral.sh/uv/) (packages the agent)
 - AWS credentials configured
 - Target region supports AgentCore ([check availability](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-regions.html))
+
+Stack names end with your region, for example `AgentCoreNovaSonicBidiRuntime-us-east-1`. Replace `<region>` in the commands below.
 
 ### Step 1: Bootstrap CDK (one-time setup)
 
 ```bash
 cd cdk
-npx cdk bootstrap --no-cli-pager
+npm install
+npx cdk bootstrap
 ```
 
-This sets up CDK deployment resources in your AWS account/region. Required once per account/region combination.
-
-### Step 2: Deploy Infrastructure Stack
+CDK synthesizes every stack on each command, so `frontend/dist` must exist. If you haven't built the frontend yet, create a placeholder:
 
 ```bash
-cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiInfra --no-cli-pager
+mkdir -p ../frontend/dist && echo "<html></html>" > ../frontend/dist/index.html
 ```
 
-**Creates:**
-- ECR Repository for agent container
-- S3 bucket for agent code storage
-- CodeBuild project for container builds
-- IAM roles for AgentCore runtime
-
-**Time:** ~2 minutes
-
-### Step 3: Deploy Authentication Stack
+### Step 2: Deploy the Authentication Stack
 
 ```bash
-cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiAuth --no-cli-pager
+npx cdk deploy AgentCoreNovaSonicBidiAuth-<region>
 ```
 
-**Creates:**
-- Cognito User Pool (email/password authentication)
-- User Pool Client for frontend
-- Cognito Identity Pool for AWS credential vending
-- Authenticated IAM Role with Bedrock AgentCore permissions
+Creates the Cognito User Pool, its app client, the Identity Pool, and the IAM role for signed-in users. That role can only invoke this sample's runtime.
 
-**Time:** ~2 minutes
-
-### Step 4: Deploy Runtime Stack
+### Step 3: Deploy the Runtime Stack
 
 ```bash
-cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager
+npx cdk deploy AgentCoreNovaSonicBidiRuntime-<region>
 ```
 
-**Creates:**
-- Packages agent code with dependencies
-- Builds ARM64 Docker container via CodeBuild
-- Pushes container to ECR
-- Creates AgentCore Runtime with WebSocket support
-- Configures IAM authentication
+Packages the agent, uploads the zip as a CDK asset, and creates:
+- The AgentCore Runtime `nova_sonic_voice_agent` (Python 3.13, entry point `strands_agent.py`, HTTP protocol with the `/ws` WebSocket, IAM SigV4 inbound auth)
+- Its execution role: read access to this zip only, Nova Sonic invocation, CloudWatch Logs, X-Ray, and AgentCore workload identity
 
-**Time:** ~10 minutes (container build takes 5-10 minutes)
+**Time:** under a minute.
 
-**Note:** This step takes the longest due to container compilation. The deployment waits for CodeBuild to complete.
+### Step 4: Build and Deploy the Frontend Stack
 
-### Step 5: Deploy Frontend Stack
+The frontend build needs the Cognito IDs and the runtime ARN.
 
-First, build the frontend with configuration from deployed stacks:
-
-**Windows (PowerShell):**
+**Windows (PowerShell), from the repository root:**
 ```powershell
-$agentRuntimeArn = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager
-$region = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='Region'].OutputValue" --output text --no-cli-pager
-$userPoolId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text --no-cli-pager
-$userPoolClientId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text --no-cli-pager
-$identityPoolId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='IdentityPoolId'].OutputValue" --output text --no-cli-pager
-
-.\scripts\build-frontend.ps1 -UserPoolId $userPoolId -UserPoolClientId $userPoolClientId -IdentityPoolId $identityPoolId -AgentRuntimeArn $agentRuntimeArn -Region $region
-
+$r = aws configure get region
+function Out($stack, $key) { aws cloudformation describe-stacks --stack-name "$stack-$r" --query "Stacks[0].Outputs[?OutputKey=='$key'].OutputValue" --output text --no-cli-pager }
+.\scripts\build-frontend.ps1 `
+  -UserPoolId (Out AgentCoreNovaSonicBidiAuth UserPoolId) `
+  -UserPoolClientId (Out AgentCoreNovaSonicBidiAuth UserPoolClientId) `
+  -IdentityPoolId (Out AgentCoreNovaSonicBidiAuth IdentityPoolId) `
+  -AgentRuntimeArn (Out AgentCoreNovaSonicBidiRuntime AgentRuntimeArn) `
+  -Region $r
 cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiFrontend --no-cli-pager
+npx cdk deploy "AgentCoreNovaSonicBidiFrontend-$r"
 ```
 
-**macOS/Linux (Bash):**
+**macOS/Linux (Bash), from the repository root:**
 ```bash
-AGENT_RUNTIME_ARN=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager)
-REGION=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='Region'].OutputValue" --output text --no-cli-pager)
-USER_POOL_ID=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text --no-cli-pager)
-USER_POOL_CLIENT_ID=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text --no-cli-pager)
-IDENTITY_POOL_ID=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='IdentityPoolId'].OutputValue" --output text --no-cli-pager)
-
-./scripts/build-frontend.sh "$USER_POOL_ID" "$USER_POOL_CLIENT_ID" "$IDENTITY_POOL_ID" "$AGENT_RUNTIME_ARN" "$REGION"
-
+R=$(aws configure get region)
+out() { aws cloudformation describe-stacks --stack-name "$1-$R" --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text --no-cli-pager; }
+./scripts/build-frontend.sh \
+  "$(out AgentCoreNovaSonicBidiAuth UserPoolId)" \
+  "$(out AgentCoreNovaSonicBidiAuth UserPoolClientId)" \
+  "$(out AgentCoreNovaSonicBidiAuth IdentityPoolId)" \
+  "$(out AgentCoreNovaSonicBidiRuntime AgentRuntimeArn)" \
+  "$R"
 cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiFrontend --no-cli-pager
+npx cdk deploy "AgentCoreNovaSonicBidiFrontend-$R"
 ```
 
-**Creates:**
-- S3 bucket for static hosting
-- CloudFront distribution with OAC
-- Deploys React app with authentication UI
+Creates a private S3 bucket and a CloudFront distribution with Origin Access Control, and uploads the app.
 
-**Time:** ~5 minutes
-
-### Step 6: Get Your Application URL
+### Step 5: Get Your Application URL
 
 ```bash
-aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiFrontend --query "Stacks[0].Outputs[?OutputKey=='WebsiteUrl'].OutputValue" --output text --no-cli-pager
+aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiFrontend-<region> --query "Stacks[0].Outputs[?OutputKey=='WebsiteUrl'].OutputValue" --output text --no-cli-pager
+```
+
+### Optional: Create Users Yourself
+
+Self-sign-up is on by default. To add a user without the sign-up flow (Cognito emails a temporary password; the app asks for a new one at first sign-in):
+
+```bash
+aws cognito-idp admin-create-user --user-pool-id <UserPoolId> --username user@example.com \
+  --user-attributes Name=email,Value=user@example.com Name=email_verified,Value=true \
+  --desired-delivery-mediums EMAIL
 ```
 
 ---
 
 ## Updating the Agent
 
-### Updating Agent Code
-
-To modify the agent behavior:
-
-1. **Edit the agent code:**
-   - `agent/strands_agent.py` - Agent logic, tools, system prompt
-   - `agent/requirements.txt` - Python dependencies
-
-2. **Redeploy the runtime stack:**
+1. Edit `agent/strands_agent.py` (tools, system prompt) or `agent/requirements.in` (dependencies).
+2. If you changed dependencies, regenerate the pinned file:
+   ```bash
+   cd agent
+   uv pip compile requirements.in --universal --python-version 3.13 -o requirements.txt
+   ```
+3. Redeploy only the runtime stack:
    ```bash
    cd cdk
-   npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager
+   npx cdk deploy AgentCoreNovaSonicBidiRuntime-<region>
    ```
 
-**What happens:**
-- Agent code is packaged as ZIP
-- New Docker container is built with updated code
-- Container is pushed to ECR
-- AgentCore runtime is updated with new container
-- Takes ~10 minutes (container build time)
+CDK rebuilds the zip and AgentCore Runtime switches to the new version in under a minute. The runtime ARN doesn't change, so you don't need to rebuild the frontend.
 
-**Note:** You only need to redeploy the Runtime stack, not all stacks.
+Every package must have an arm64 Linux wheel (`--only-binary :all:`). If a dependency only ships as source, packaging fails with a clear uv error; choose a version that has wheels.
 
-### Updating Frontend
+### Change Runtime Settings
 
-To modify the UI:
+Model, voice, sample rates, and Bedrock region are environment variables in `cdk/lib/runtime-stack.ts`. See [CUSTOMIZATION.md](CUSTOMIZATION.md#agent-customization).
 
-1. **Edit frontend code:**
-   - `frontend/src/App.tsx` - Main UI component
-   - `frontend/src/hooks/useVoiceAgent.ts` - Voice agent logic
-   - `frontend/src/components/` - Reusable components
+### Updating the Frontend
 
-2. **Rebuild and redeploy:**
+Edit `frontend/src`, then repeat [Step 4](#step-4-build-and-deploy-the-frontend-stack).
 
-**Windows (PowerShell):**
-```powershell
-$agentRuntimeArn = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager
-$region = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='Region'].OutputValue" --output text --no-cli-pager
-$userPoolId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text --no-cli-pager
-$userPoolClientId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text --no-cli-pager
-$identityPoolId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='IdentityPoolId'].OutputValue" --output text --no-cli-pager
+---
 
-.\scripts\build-frontend.ps1 -UserPoolId $userPoolId -UserPoolClientId $userPoolClientId -IdentityPoolId $identityPoolId -AgentRuntimeArn $agentRuntimeArn -Region $region
+## Upgrading from the Container-Based Version
 
-cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiFrontend --no-cli-pager
-```
+Earlier versions of this sample built a container image with CodeBuild and used a fourth stack, `AgentCoreNovaSonicBidiInfra-<region>` (ECR repository, CodeBuild project, source bucket, execution role).
 
-**macOS/Linux (Bash):**
-```bash
-AGENT_RUNTIME_ARN=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager)
-REGION=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='Region'].OutputValue" --output text --no-cli-pager)
-USER_POOL_ID=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text --no-cli-pager)
-USER_POOL_CLIENT_ID=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text --no-cli-pager)
-IDENTITY_POOL_ID=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='IdentityPoolId'].OutputValue" --output text --no-cli-pager)
+AgentCore can't change an existing runtime from a container image to a code zip ("Agent artifact type cannot be updated"), so the code-based runtime uses a new name, `nova_sonic_voice_agent`, and gets a new ARN. `deploy-all` handles the upgrade:
 
-./scripts/build-frontend.sh "$USER_POOL_ID" "$USER_POOL_CLIENT_ID" "$IDENTITY_POOL_ID" "$AGENT_RUNTIME_ARN" "$REGION"
+1. Updates the Auth stack so signed-in users can invoke the new runtime.
+2. Updates the Frontend stack first, to drop its old CloudFormation reference to the runtime ARN.
+3. Creates the new runtime and deletes the old one.
+4. Deletes the `AgentCoreNovaSonicBidiInfra-<region>` stack.
+5. Rebuilds and redeploys the frontend with the new runtime ARN.
 
-cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiFrontend --no-cli-pager
-```
-
-**Time:** ~5 minutes
-
-### Common Update Scenarios
-
-#### Change Model
-
-Edit `agent/strands_agent.py`:
-```python
-MODEL_ID = os.getenv("MODEL_ID", "amazon.nova-pro-v1:0")  # Change model
-```
-
-Then redeploy runtime:
-```bash
-cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager
-```
-
-#### Add New Tool
-
-Edit `agent/strands_agent.py`:
-```python
-@tool
-def my_new_tool(param: str) -> str:
-    """Tool description"""
-    return f"Result: {param}"
-
-# Add to agent tools list
-voice_agent = BidiAgent(
-    model=sonic_model,
-    tools=[calculate_expression, get_weather, my_new_tool],  # Add here
-    system_prompt="..."
-)
-```
-
-Then redeploy runtime:
-```bash
-cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager
-```
-
-#### Add Python Dependency
-
-Edit `agent/requirements.txt`:
-```
-strands-agents
-aws_sdk_bedrock_runtime
-fastapi
-uvicorn[standard]
-websockets
-prompt_toolkit
-pyaudio
-requests  # Add new dependency
-```
-
-Then redeploy runtime:
-```bash
-cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager
-```
+Cognito users are kept. If you upgrade by hand, follow the same order.
 
 ---
 
@@ -275,112 +198,49 @@ npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager
 
 ### Stack Deployment Failed
 
-Check the stack status:
 ```bash
-aws cloudformation describe-stacks --stack-name <stack-name> --query "Stacks[0].StackStatus" --no-cli-pager
+aws cloudformation describe-stack-events --stack-name <stack-name> --max-items 20 --query "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]" --no-cli-pager
 ```
 
-View stack events to see what failed:
-```bash
-aws cloudformation describe-stack-events --stack-name <stack-name> --max-items 20 --no-cli-pager
-```
+### Packaging Failed
 
-### Container Build Failed
+- `uv: command not found`: install [uv](https://docs.astral.sh/uv/getting-started/installation/).
+- `No solution found ... only-binary`: a dependency has no arm64 Linux wheel for Python 3.13. Pin a version that does.
+- `Package exceeds AgentCore limits`: the zip is over 250 MB zipped or 750 MB unzipped. Remove unused dependencies.
 
-Check CodeBuild logs:
-```bash
-# Get build project name
-BUILD_PROJECT=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiInfra --query "Stacks[0].Outputs[?OutputKey=='BuildProjectName'].OutputValue" --output text --no-cli-pager)
+### Runtime Created but Connections Fail
 
-# Get latest build ID
-BUILD_ID=$(aws codebuild list-builds-for-project --project-name $BUILD_PROJECT --max-items 1 --query "ids[0]" --output text --no-cli-pager)
-
-# View build logs
-aws codebuild batch-get-builds --ids $BUILD_ID --query "builds[0].logs" --no-cli-pager
-```
-
-### Rollback Failed Deployment
-
-If a deployment fails and you need to rollback:
+The runtime logs show the agent's output, including startup errors:
 
 ```bash
-# Delete the failed stack
-aws cloudformation delete-stack --stack-name <stack-name>
-
-# Wait for deletion to complete
-aws cloudformation wait stack-delete-complete --stack-name <stack-name>
-
-# Redeploy
-cd cdk
-npx cdk deploy <stack-name> --no-cli-pager
+aws logs tail "/aws/bedrock-agentcore/runtimes/<runtime-id>-DEFAULT" --follow --no-cli-pager
 ```
 
-### Clean Deployment (Start Fresh)
+Each session should log `starting voice agent on 0.0.0.0:8080`. If it shows `127.0.0.1`, the `AGENT_HOST` environment variable is missing from the runtime stack. See also [TROUBLESHOOTING.md](TROUBLESHOOTING.md#websocket-connection-errors).
 
-To completely remove and redeploy:
+### Windows: "EPERM: operation not permitted, rename ... cdk.out"
 
-```bash
-# Delete all stacks in reverse order
-cd cdk
-npx cdk destroy AgentCoreNovaSonicBidiFrontend --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiRuntime --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiAuth --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiInfra --no-cli-pager
+A previous CDK run still holds files in the output folder. Use a fresh output directory, as `deploy-all` does:
 
-# Redeploy
-cd ..
-./deploy-all.ps1  # or ./deploy-all.sh
+```powershell
+npx cdk deploy <stack-name> --output "cdk.out.$(Get-Date -Format yyyyMMddHHmmss)"
 ```
-
-**Warning:** This will delete all user accounts in Cognito and all data.
-
----
-
-## Advanced Deployment
-
-### Deploy to Different Region
-
-```bash
-export AWS_DEFAULT_REGION="eu-west-1"
-export AWS_REGION="eu-west-1"
-./deploy-all.sh
-```
-
-### Deploy with Custom Stack Names
-
-Edit `cdk/bin/app.ts` to customize stack names before deploying.
-
-### Deploy Multiple Environments
-
-Use CDK context to deploy multiple environments:
-
-```bash
-# Development
-npx cdk deploy --all --context environment=dev --no-cli-pager
-
-# Production
-npx cdk deploy --all --context environment=prod --no-cli-pager
-```
-
-Then modify `cdk/bin/app.ts` to use the context value in stack names.
 
 ---
 
 ## Cleanup
 
-To remove all deployed resources:
+Delete the stacks in reverse order:
 
 ```bash
 cd cdk
-npx cdk destroy AgentCoreNovaSonicBidiFrontend --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiRuntime --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiAuth --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiInfra --no-cli-pager
+npx cdk destroy AgentCoreNovaSonicBidiFrontend-<region>
+npx cdk destroy AgentCoreNovaSonicBidiRuntime-<region>
+npx cdk destroy AgentCoreNovaSonicBidiAuth-<region>
 ```
 
-**Note:** Cognito User Pool will be deleted along with all user accounts.
+This deletes the Cognito User Pool and all user accounts.
 
-**Manual cleanup may be required for:**
-- ECR images (if you want to delete them)
-- CloudWatch log groups (retained by default)
-- S3 buckets (may need to empty first if versioning is enabled)
+Resources that stay behind:
+- CloudWatch log groups for the runtime (`/aws/bedrock-agentcore/runtimes/...`)
+- The agent zip in the CDK bootstrap bucket (`cdk-hnb659fds-assets-<account>-<region>`), shared with other CDK apps in the account

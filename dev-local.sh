@@ -18,8 +18,8 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-ACCOUNT_ID=$(echo "$CALLER_IDENTITY" | python3 -c "import sys,json; print(json.load(sys.stdin)['Account'])")
-ARN=$(echo "$CALLER_IDENTITY" | python3 -c "import sys,json; print(json.load(sys.stdin)['Arn'])")
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+ARN=$(aws sts get-caller-identity --query Arn --output text)
 echo -e "\033[0;32m      ✓ Authenticated as: $ARN\033[0m"
 echo -e "\033[0;32m      AWS Account: $ACCOUNT_ID\033[0m"
 
@@ -96,26 +96,34 @@ else
     echo -e "\033[0;32m      ✓ Certificate already exists\033[0m"
 fi
 
-# Step 5: Check Python availability
-echo -e "\n\033[0;33m[5/8] Checking Python installation...\033[0m"
-echo -e "\033[0;90m      (Required for running the agent locally)\033[0m"
-if ! command -v python3 &> /dev/null; then
-    echo -e "\033[0;31m      ❌ Python 3.8+ is required but not installed\033[0m"
+# Step 5: Check uv (Python package manager) and Nova 2.5 Sonic access
+echo -e "\n\033[0;33m[5/8] Checking uv and model access...\033[0m"
+echo -e "\033[0;90m      (uv installs Python 3.13 and the agent dependencies)\033[0m"
+if ! command -v uv &> /dev/null; then
+    echo -e "\033[0;31m      ❌ uv is required but not installed\033[0m"
     echo ""
-    echo -e "\033[0;33m      Please install Python 3.8 or later:\033[0m"
-    echo -e "\033[0;36m        https://www.python.org/downloads/\033[0m"
+    echo -e "\033[0;33m      Install uv, then re-run this script:\033[0m"
+    echo -e "\033[0;36m        curl -LsSf https://astral.sh/uv/install.sh | sh\033[0m"
+    echo -e "\033[0;90m        https://docs.astral.sh/uv/getting-started/installation/\033[0m"
     exit 1
 fi
-PYTHON_VERSION=$(python3 --version 2>&1)
-echo -e "\033[0;32m      ✓ $PYTHON_VERSION\033[0m"
+echo -e "\033[0;32m      ✓ $(uv --version)\033[0m"
+
+BEDROCK_REGION="${BEDROCK_REGION:-us-east-1}"
+MODEL_ID="${MODEL_ID:-amazon.nova-2-5-sonic}"
+if aws bedrock get-foundation-model --model-identifier "$MODEL_ID" --region "$BEDROCK_REGION" > /dev/null 2>&1; then
+    echo -e "\033[0;32m      ✓ $MODEL_ID is available in $BEDROCK_REGION\033[0m"
+else
+    echo -e "\033[0;33m      ⚠ Could not find $MODEL_ID in $BEDROCK_REGION. Check model access in the Bedrock console.\033[0m"
+fi
 
 # Step 6: Check Node.js availability
 echo -e "\n\033[0;33m[6/8] Checking Node.js installation...\033[0m"
 echo -e "\033[0;90m      (Required for frontend development server)\033[0m"
 if ! command -v node &> /dev/null; then
-    echo -e "\033[0;31m      ❌ Node.js 18+ is required but not installed\033[0m"
+    echo -e "\033[0;31m      ❌ Node.js 22+ is required but not installed\033[0m"
     echo ""
-    echo -e "\033[0;33m      Please install Node.js 18 or later:\033[0m"
+    echo -e "\033[0;33m      Please install Node.js 22 or later:\033[0m"
     echo -e "\033[0;36m        https://nodejs.org/en/download/\033[0m"
     exit 1
 fi
@@ -125,26 +133,21 @@ echo -e "\033[0;32m      ✓ Node.js $NODE_VERSION\033[0m"
 # Step 7: Install dependencies
 echo -e "\n\033[0;33m[7/8] Installing dependencies...\033[0m"
 
-echo -e "\033[0;90m      Installing agent dependencies...\033[0m"
-echo -e "\033[0;90m      (bedrock-agentcore for local HTTP server, strands-agents framework, boto3 for AWS)\033[0m"
-if [ ! -d "agent/venv" ]; then
-    echo -e "\033[0;90m      Creating Python virtual environment and installing dependencies...\033[0m"
-    cd agent
-    python3 -m venv venv
-    source venv/bin/activate
-    pip install -r requirements.txt
-    cd ..
-else
-    echo -e "\033[0;90m      Virtual environment already exists\033[0m"
+# Sync agent dependencies on every run so the venv always matches requirements.txt
+echo -e "\033[0;90m      Syncing agent dependencies with uv...\033[0m"
+cd agent
+if [ ! -x "venv/bin/python" ]; then
+    uv venv venv --python 3.13 --quiet
 fi
-
+if ! uv pip sync requirements.txt --python venv/bin/python --quiet; then
+    echo -e "\033[0;31m      ❌ Failed to install agent dependencies\033[0m"
+    exit 1
+fi
+cd ..
+echo -e "\033[0;32m      ✓ Agent dependencies installed\033[0m"
 echo -e "\033[0;90m      Installing frontend dependencies...\033[0m"
 cd frontend
-if [ ! -d "node_modules" ]; then
-    npm install
-else
-    echo -e "\033[0;90m      Frontend dependencies already installed\033[0m"
-fi
+npm install --no-fund --no-audit --loglevel=error
 cd ..
 
 # Create local environment file for frontend
@@ -187,8 +190,7 @@ trap cleanup SIGINT SIGTERM
 
 # Start backend
 cd agent
-source venv/bin/activate
-PYTHONIOENCODING=utf-8 python3 strands_agent.py 2>&1 | sed 's/^/[BACKEND] /' &
+PYTHONIOENCODING=utf-8 venv/bin/python strands_agent.py 2>&1 | sed 's/^/[BACKEND] /' &
 BACKEND_PID=$!
 cd ..
 

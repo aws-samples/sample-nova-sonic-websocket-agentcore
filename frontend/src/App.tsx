@@ -1,367 +1,307 @@
-import { useState, useEffect, useRef } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import Avatar from '@cloudscape-design/chat-components/avatar';
+import ChatBubble from '@cloudscape-design/chat-components/chat-bubble';
+import LoadingBar from '@cloudscape-design/chat-components/loading-bar';
+import SupportPromptGroup from '@cloudscape-design/chat-components/support-prompt-group';
+import Alert from '@cloudscape-design/components/alert';
 import AppLayout from '@cloudscape-design/components/app-layout';
-import TopNavigation from '@cloudscape-design/components/top-navigation';
-import ContentLayout from '@cloudscape-design/components/content-layout';
-import Container from '@cloudscape-design/components/container';
-import SpaceBetween from '@cloudscape-design/components/space-between';
 import Box from '@cloudscape-design/components/box';
 import Button from '@cloudscape-design/components/button';
-import Grid from '@cloudscape-design/components/grid';
-import ChatBubble from '@cloudscape-design/chat-components/chat-bubble';
-import Avatar from '@cloudscape-design/chat-components/avatar';
-import LoadingBar from '@cloudscape-design/chat-components/loading-bar';
-import LiveRegion from '@cloudscape-design/components/live-region';
+import ButtonGroup from '@cloudscape-design/components/button-group';
+import Container from '@cloudscape-design/components/container';
+import ContentLayout from '@cloudscape-design/components/content-layout';
+import Header from '@cloudscape-design/components/header';
 import Icon from '@cloudscape-design/components/icon';
-import Alert from '@cloudscape-design/components/alert';
-import Flashbar from '@cloudscape-design/components/flashbar';
-import { useVoiceAgent } from './hooks/useVoiceAgent';
-import { getCurrentUser, signOut } from './auth';
+import LiveRegion from '@cloudscape-design/components/live-region';
+import SpaceBetween from '@cloudscape-design/components/space-between';
+import StatusIndicator from '@cloudscape-design/components/status-indicator';
+import TopNavigation from '@cloudscape-design/components/top-navigation';
+import * as tokens from '@cloudscape-design/design-tokens';
+import { applyMode, Mode } from '@cloudscape-design/global-styles';
+import { AuthUser, getCurrentUser, signOut } from './auth';
+import { ConversationTurn, useVoiceAgent } from './hooks/useVoiceAgent';
 
-interface AuthUser {
-  email: string;
+const AuthModal = lazy(() => import('./AuthModal'));
+
+const isLocalDev = import.meta.env.VITE_LOCAL_DEV === 'true';
+const LOCAL_USER: AuthUser = { username: 'local-dev-user', email: 'local.developer@localhost' };
+
+const SUPPORT_PROMPTS = [
+  { id: 'calc', text: "What's 25 times 4?" },
+  { id: 'weather', text: "What's the weather in Paris?" },
+  { id: 'time', text: 'What time is it in Tokyo?' },
+];
+
+const ASSISTANT_NAME = 'Nova 2.5 Sonic assistant';
+
+/** "jane.doe@example.com" -> "JD", "jane@example.com" -> "JA" */
+function initialsFor(email: string): string {
+  const words = email.split('@')[0].split(/[^a-zA-Z]+/).filter(Boolean);
+  const initials = words.length > 1 ? words[0][0] + words[1][0] : (words[0] ?? 'U').slice(0, 2);
+  return initials.toUpperCase();
 }
 
-function App() {
-  const isLocalDev = (import.meta as any).env.VITE_LOCAL_DEV === 'true';
+function preferredMode(): Mode {
+  const stored = localStorage.getItem('visual-mode');
+  if (stored === Mode.Dark || stored === Mode.Light) return stored;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? Mode.Dark : Mode.Light;
+}
 
-  // Voice agent hook
+function TurnBubble({ turn, user }: { turn: ConversationTurn; user: AuthUser }) {
+  const isUser = turn.role === 'user';
+  const author = isUser ? user.email : ASSISTANT_NAME;
+  const showActions = !isUser && turn.final && turn.text.length > 0;
+  return (
+    <ChatBubble
+      type={isUser ? 'outgoing' : 'incoming'}
+      align={isUser ? 'end' : 'start'}
+      ariaLabel={`${author} at ${turn.timestamp.toLocaleTimeString()}`}
+      avatar={
+        isUser ? (
+          <Avatar ariaLabel={author} tooltipText={author} initials={initialsFor(user.email)} />
+        ) : (
+          <Avatar ariaLabel={author} tooltipText={author} iconName="gen-ai" color="gen-ai" />
+        )
+      }
+      actions={
+        showActions ? (
+          <ButtonGroup
+            variant="icon"
+            ariaLabel="Response actions"
+            items={[
+              {
+                type: 'icon-copy-to-clipboard',
+                id: 'copy',
+                text: 'Copy',
+                textToCopy: turn.text,
+                copySuccessText: 'Response copied',
+                copyErrorText: 'Response could not be copied',
+              },
+            ]}
+          />
+        ) : undefined
+      }
+    >
+      {turn.text}
+      {turn.interrupted && (
+        <Box variant="small" color="text-status-inactive">
+          Interrupted
+        </Box>
+      )}
+    </ChatBubble>
+  );
+}
+
+export default function App() {
   const voiceAgent = useVoiceAgent();
+  const chatLogRef = useRef<HTMLDivElement>(null);
 
-  // Ref for auto-scrolling chat container
-  const chatContainerRef = useRef<HTMLDivElement>(null);
-
-  // All hooks declared at the top level to maintain consistent order
-  const [error, setError] = useState('');
-  const [user, setUser] = useState<AuthUser | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(isLocalDev ? LOCAL_USER : null);
+  const [checkingAuth, setCheckingAuth] = useState(!isLocalDev);
   const [showAuthModal, setShowAuthModal] = useState(false);
-  const [checkingAuth, setCheckingAuth] = useState(true);
-  const [AuthModalComponent, setAuthModalComponent] = useState<any>(null);
-  const [showWelcomeFlashbar, setShowWelcomeFlashbar] = useState(true);
+  const [mode, setMode] = useState<Mode>(preferredMode);
 
-  // Authentication effect
   useEffect(() => {
-    if (isLocalDev) {
-      // Skip authentication in local development mode
-      setCheckingAuth(false);
-      setUser({ email: 'local-dev@example.com' } as AuthUser);
-    } else {
-      checkAuth();
-    }
-  }, [isLocalDev]);
+    applyMode(mode);
+    localStorage.setItem('visual-mode', mode);
+  }, [mode]);
 
-  // Auto-scroll to bottom when conversation history changes
   useEffect(() => {
-    if (chatContainerRef.current) {
-      chatContainerRef.current.scrollTop = chatContainerRef.current.scrollHeight;
-    }
-  }, [voiceAgent.conversationHistory, voiceAgent.isSpeaking]);
-
-  // AuthModal loading effect
-  useEffect(() => {
-    if (!isLocalDev && showAuthModal && !AuthModalComponent) {
-      import('./AuthModal').then(module => {
-        setAuthModalComponent(() => module.default);
-      });
-    }
-  }, [showAuthModal, AuthModalComponent, isLocalDev]);
-
-  const checkAuth = async () => {
     if (isLocalDev) return;
+    getCurrentUser()
+      .then(setUser)
+      .catch(() => setUser(null))
+      .finally(() => setCheckingAuth(false));
+  }, []);
 
-    try {
-      const currentUser = await getCurrentUser();
-      setUser(currentUser);
-    } catch (err) {
-      setUser(null);
-    } finally {
-      setCheckingAuth(false);
-    }
-  };
+  // Keep the newest message in view; only the message log scrolls.
+  useEffect(() => {
+    const log = chatLogRef.current;
+    if (log) log.scrollTop = log.scrollHeight;
+  }, [voiceAgent.turns, voiceAgent.isGenerating]);
 
-  const handleSignOut = async () => {
-    if (isLocalDev) return;
-
-    try {
-      signOut();
-    } catch (err) {
-      console.error('Error signing out:', err);
-    }
+  const handleSignOut = () => {
+    voiceAgent.stop();
+    signOut();
     setUser(null);
   };
 
-  const handleAuthSuccess = async () => {
-    setShowAuthModal(false);
-    await checkAuth();
-  };
+  const { status, turns, isGenerating, isSpeaking, activity, awaitingTranscript: waitingForAssistant } = voiceAgent;
 
-  const [isConnecting, setIsConnecting] = useState(false);
+  let statusText = 'Listening';
+  if (activity) statusText = activity;
+  else if (isSpeaking) statusText = 'Speaking';
+  else if (isGenerating) statusText = 'Generating a response';
 
-  const handleMainClick = async () => {
-    if (!voiceAgent.isConnected && !isConnecting) {
-      setShowWelcomeFlashbar(false); // Dismiss flashbar when starting
-      setIsConnecting(true);
-      try {
-        await voiceAgent.connect();
-        // Auto-start recording after connection
-        setTimeout(() => {
-          voiceAgent.startRecording();
-        }, 1000);
-      } finally {
-        setIsConnecting(false);
-      }
-    }
-  };
-
-  const handleStop = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    voiceAgent.disconnect();
-  };
-
-  if (checkingAuth) {
-    return (
-      <>
-        <TopNavigation
-          identity={{
-            href: "#",
-            title: "Nova Sonic Voice Agent"
-          }}
-          utilities={[
-            {
-              type: "button",
-              text: user ? `${user.email} | Sign Out` : "Sign In",
-              iconName: user ? "user-profile" : "lock-private",
-              onClick: () => {
-                if (user) {
-                  handleSignOut();
-                } else {
-                  setShowAuthModal(true);
-                }
-              }
-            }
-          ]}
-          i18nStrings={{
-            overflowMenuTriggerText: "More",
-            overflowMenuTitleText: "All"
-          }}
-        />
-        <AppLayout
-          navigationHide={true}
-          toolsHide={true}
-          disableContentPaddings
-          contentType="default"
-          content={
-            <ContentLayout defaultPadding>
-              <Box textAlign="center" padding="xxl">
-                Loading...
-              </Box>
-            </ContentLayout>
-          }
-        />
-      </>
-    );
-  }
+  const accountUtility = isLocalDev
+    ? { type: 'button' as const, text: 'Local development', iconName: 'settings' as const }
+    : {
+        type: 'button' as const,
+        text: user ? `Sign out ${user.email}` : 'Sign in',
+        iconName: user ? ('user-profile' as const) : ('lock-private' as const),
+        onClick: () => (user ? handleSignOut() : setShowAuthModal(true)),
+      };
 
   return (
     <>
-      {!isLocalDev && AuthModalComponent && (
-        <AuthModalComponent
-          visible={showAuthModal}
-          onDismiss={() => setShowAuthModal(false)}
-          onSuccess={handleAuthSuccess}
+      <div id="top-nav">
+        <TopNavigation
+          identity={{ href: '#', title: 'Nova 2.5 Sonic voice agent' }}
+          utilities={[
+            {
+              type: 'button',
+              text: mode === Mode.Dark ? 'Light mode' : 'Dark mode',
+              onClick: () => setMode(mode === Mode.Dark ? Mode.Light : Mode.Dark),
+            },
+            accountUtility,
+          ]}
         />
+      </div>
+      {showAuthModal && (
+        <Suspense fallback={null}>
+          <AuthModal
+            visible={showAuthModal}
+            onDismiss={() => setShowAuthModal(false)}
+            onSuccess={async () => {
+              setShowAuthModal(false);
+              setUser(await getCurrentUser());
+            }}
+          />
+        </Suspense>
       )}
-      <TopNavigation
-        identity={{
-          href: "#",
-          title: isLocalDev
-            ? "Nova Sonic Voice Agent (Local Dev)"
-            : "Nova Sonic Voice Agent"
-        }}
-        utilities={isLocalDev ? [
-          {
-            type: "button",
-            text: "Local Development",
-            iconName: "settings"
-          }
-        ] : [
-          {
-            type: "button",
-            text: user ? `${user.email} | Sign Out` : "Sign In",
-            iconName: user ? "user-profile" : "lock-private",
-            onClick: () => {
-              if (user) {
-                handleSignOut();
-              } else {
-                setShowAuthModal(true);
-              }
-            }
-          }
-        ]}
-        i18nStrings={{
-          overflowMenuTriggerText: "More",
-          overflowMenuTitleText: "All"
-        }}
-      />
       <AppLayout
-        navigationHide={true}
-        toolsHide={true}
-        disableContentPaddings
-        contentType="default"
+        headerSelector="#top-nav"
+        navigationHide
+        toolsHide
+        maxContentWidth={880}
         content={
-          <ContentLayout defaultPadding>
-            <Grid
-              gridDefinition={[
-                { colspan: { default: 12, xs: 1, s: 2 } },
-                { colspan: { default: 12, xs: 10, s: 8 } },
-                { colspan: { default: 12, xs: 1, s: 2 } }
-              ]}
-            >
-              <div />
-              <SpaceBetween size="l">
-                {voiceAgent.error ? (
-                  <Alert 
-                    type="error" 
-                    dismissible 
-                    onDismiss={voiceAgent.clearError}
-                  >
-                    {voiceAgent.error}
-                  </Alert>
-                ) : null}
-                {error ? (
-                  <Alert type="error" dismissible onDismiss={() => setError('')}>
-                    {error}
-                  </Alert>
-                ) : null}
-                {voiceAgent.conversationHistory.length === 0 && showWelcomeFlashbar && (
-                  <Flashbar
-                    items={[
-                      {
-                        type: 'info',
-                        content: user 
-                          ? 'Start a voice conversation with the AI assistant. Click "Start Chatting" below to begin.'
-                          : 'Start a voice conversation with the AI assistant. Sign in or sign up to start chatting.',
-                        dismissible: true,
-                        onDismiss: () => setShowWelcomeFlashbar(false),
-                      }
-                    ]}
-                  />
-                )}
-                <Container>
-                  <SpaceBetween size="m">
-                    {/* Chat History Area */}
-                    <div 
-                      ref={chatContainerRef}
-                      style={{ minHeight: '300px', maxHeight: '500px', overflowY: 'auto' }}
-                    >
-                      {voiceAgent.conversationHistory.length === 0 ? null : (
-                        <SpaceBetween size="xs">
-                          {voiceAgent.conversationHistory.map((turn, index) => {
-                            // Show loading bar on last assistant message if agent is still speaking
-                            const showLoading = 
-                              turn.role === 'assistant' && 
-                              index === voiceAgent.conversationHistory.length - 1 &&
-                              voiceAgent.isSpeaking;
-
-                            return (
-                              <ChatBubble
-                                key={`history-${index}`}
-                                type={turn.role === 'user' ? 'outgoing' : 'incoming'}
-                                ariaLabel={`${turn.role === 'user' ? 'User' : 'AI Assistant'} message at ${new Date().toLocaleTimeString()}`}
-                                showLoadingBar={showLoading}
-                                avatar={
-                                  turn.role === 'user' ? (
-                                    <Avatar 
-                                      ariaLabel="Benjamin Lecoq" 
-                                      tooltipText="Benjamin Lecoq"
-                                      initials="BL" 
-                                    />
-                                  ) : (
-                                    <Avatar 
-                                      ariaLabel="Generative AI assistant" 
-                                      tooltipText="Generative AI assistant"
-                                      iconName="gen-ai" 
-                                      color="gen-ai" 
-                                    />
-                                  )
-                                }
-                              >
-                                {turn.transcript}
-                              </ChatBubble>
-                            );
-                          })}
-                        </SpaceBetween>
-                      )}
-                    </div>
-
-                    {/* Fixed Button with Nested Audio Bar */}
-                    <div style={{ borderTop: '1px solid #e9ebed', paddingTop: '16px' }}>
-                      {!voiceAgent.isRecording ? (
-                        <Button
-                          variant="primary"
-                          iconName="microphone"
-                          onClick={handleMainClick}
-                          fullWidth
-                          disabled={!user || isConnecting || voiceAgent.isConnected}
-                          loading={isConnecting || (voiceAgent.isConnected && !voiceAgent.isRecording)}
-                        >
-                          {isConnecting || (voiceAgent.isConnected && !voiceAgent.isRecording) ? 'Connecting...' : 'Start Chatting'}
-                        </Button>
-                      ) : (
-                        <div
-                          style={{
-                            width: '100%',
-                            padding: '10px 12px',
-                            border: '2px solid #0972d3',
-                            borderRadius: '8px',
-                            backgroundColor: '#ffffff',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '8px',
-                            boxSizing: 'border-box',
-                            minHeight: '40px'
-                          }}
-                        >
-                          {/* Microphone Icon */}
-                          <div style={{ 
-                            flexShrink: 0,
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            color: '#0972d3'
-                          }}>
-                            <Icon name="microphone" size="normal" />
-                          </div>
-
-                          {/* Audio Bar (nested inside button) */}
-                          <div style={{ 
-                            flex: 1,
-                            minWidth: 0,
-                            overflow: 'hidden'
-                          }}>
-                            <LiveRegion>
-                              <LoadingBar variant="gen-ai" />
-                            </LiveRegion>
-                          </div>
-
-                          <Button
-                            variant="icon"
-                            iconName="stop-circle"
-                            onClick={handleStop}
-                            ariaLabel="Stop conversation"
-                          />
+          <ContentLayout
+            header={
+              <Header
+                variant="h1"
+                description="Talk with an assistant powered by Amazon Nova 2.5 Sonic on Amazon Bedrock AgentCore. It can calculate, check the weather, and tell the time."
+              >
+                Voice assistant
+              </Header>
+            }
+          >
+            <SpaceBetween size="l">
+              {voiceAgent.error && (
+                <Alert type="error" dismissible onDismiss={voiceAgent.clearError}>
+                  {voiceAgent.error}
+                </Alert>
+              )}
+              {voiceAgent.notice && (
+                <Alert type="info" dismissible onDismiss={voiceAgent.clearNotice}>
+                  {voiceAgent.notice}
+                </Alert>
+              )}
+              {checkingAuth ? (
+                <StatusIndicator type="loading">Checking your session</StatusIndicator>
+              ) : !user ? (
+                <Alert
+                  type="info"
+                  action={<Button onClick={() => setShowAuthModal(true)}>Sign in</Button>}
+                >
+                  Sign in or create an account to start a voice conversation.
+                </Alert>
+              ) : (
+                <Container
+                  header={
+                    <Header variant="h2">Conversation</Header>
+                  }
+                  footer={
+                    status === 'active' ? (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: tokens.spaceScaledS,
+                          padding: `${tokens.spaceScaledXs} ${tokens.spaceScaledS}`,
+                          border: `${tokens.borderWidthField} solid ${tokens.colorBorderInputFocused}`,
+                          borderRadius: tokens.borderRadiusInput,
+                          color: tokens.colorTextAccent,
+                        }}
+                      >
+                        <Icon name="microphone" />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <LiveRegion>
+                            <Box color="text-body-secondary">{statusText}</Box>
+                          </LiveRegion>
+                          {(isGenerating || isSpeaking) && <LoadingBar variant="gen-ai" />}
                         </div>
-                      )}
-                    </div>
-                  </SpaceBetween>
+                        <Button variant="icon" iconName="stop-circle" ariaLabel="End conversation" onClick={voiceAgent.stop} />
+                      </div>
+                    ) : (
+                      <Button
+                        variant="primary"
+                        iconName="microphone"
+                        fullWidth
+                        loading={status === 'connecting'}
+                        onClick={voiceAgent.start}
+                      >
+                        {status === 'connecting' ? 'Connecting' : 'Start conversation'}
+                      </Button>
+                    )
+                  }
+                >
+                  <div
+                    ref={chatLogRef}
+                    role="log"
+                    aria-label="Conversation messages"
+                    style={{ height: 'min(55vh, 520px)', overflowY: 'auto', paddingInlineEnd: tokens.spaceScaledXs }}
+                  >
+                    {turns.length === 0 && !waitingForAssistant ? (
+                      <Box textAlign="center" color="text-body-secondary" padding="xxl">
+                        {status === 'active'
+                          ? 'Say hello, or choose a suggestion.'
+                          : 'Choose Start conversation and allow microphone access. You can interrupt the assistant at any time.'}
+                      </Box>
+                    ) : (
+                      <SpaceBetween size="s">
+                        {turns.map((turn) => (
+                          <TurnBubble key={turn.id} turn={turn} user={user} />
+                        ))}
+                        {waitingForAssistant && (
+                          <ChatBubble
+                            type="incoming"
+                            ariaLabel={`${ASSISTANT_NAME} is generating a response`}
+                            showLoadingBar
+                            avatar={
+                              <Avatar
+                                ariaLabel={ASSISTANT_NAME}
+                                tooltipText={ASSISTANT_NAME}
+                                iconName="gen-ai"
+                                color="gen-ai"
+                                loading
+                              />
+                            }
+                          >
+                            <Box color="text-status-inactive">{activity ?? 'Generating a response'}</Box>
+                          </ChatBubble>
+                        )}
+                      </SpaceBetween>
+                    )}
+                  </div>
+                  {status === 'active' && !isGenerating && (
+                    <Box padding={{ top: 's' }}>
+                      <SupportPromptGroup
+                        ariaLabel="Suggested questions"
+                        alignment="horizontal"
+                        items={SUPPORT_PROMPTS}
+                        onItemClick={({ detail }) => {
+                          const prompt = SUPPORT_PROMPTS.find((item) => item.id === detail.id);
+                          if (prompt) voiceAgent.sendText(prompt.text);
+                        }}
+                      />
+                    </Box>
+                  )}
                 </Container>
-              </SpaceBetween>
-              <div />
-            </Grid>
+              )}
+            </SpaceBetween>
           </ContentLayout>
         }
       />
     </>
   );
 }
-
-export default App;

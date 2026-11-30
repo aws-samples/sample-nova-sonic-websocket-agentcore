@@ -16,12 +16,32 @@ This guide explains the technical architecture, design decisions, and project st
 
 ### Voice Pipeline
 
-1. **Authentication**: User signs in → Cognito User Pool → Identity Pool exchanges JWT for AWS credentials
-2. **Browser → AgentCore**: Microphone captures audio → AudioWorklet converts to PCM 16kHz mono → WebSocket with SigV4 signing sends to AgentCore
-3. **AgentCore → Nova Sonic**: AgentCore receives PCM → Strands BidiAgent streams to Nova Sonic (voice: tiffany)
-4. **Nova Sonic → Browser**: Agent responds with PCM audio + transcripts → Browser decodes and plays audio
-5. **Real-Time Transcripts**: Both user and assistant speech transcribed and displayed as ChatBubbles
-6. **Tool Execution**: Nova Sonic can invoke `calculate_expression` and `get_weather` tools asynchronously
+1. **Authentication**: User signs in → Cognito User Pool → Identity Pool exchanges the ID token for temporary AWS credentials
+2. **Browser → AgentCore**: The microphone is captured at the device's native rate → a capture AudioWorklet resamples to 16 kHz mono 16-bit PCM in 64 ms frames → a WebSocket with a SigV4-presigned URL sends them to AgentCore
+3. **AgentCore → Nova 2.5 Sonic**: The agent converts each frame to a Strands `AudioDelta` → Strands `BidiAgent` streams it to Amazon Nova 2.5 Sonic (`amazon.nova-2-5-sonic`, voice: tiffany)
+4. **Nova Sonic → Browser**: The agent forwards Strands Bidi events (24 kHz PCM audio, transcripts, tool use, barge-in) → a playback AudioWorklet plays audio from a ring buffer without gaps
+5. **Real-Time Transcripts**: User and assistant speech is transcribed and shown as Cloudscape chat bubbles
+6. **Barge-in**: When the user talks over the assistant, Nova Sonic emits `bidi_barge_in` and the playback worklet clears its buffer at once
+7. **Tool Execution**: Nova Sonic calls `calculate_expression`, `get_weather` (Open-Meteo), `get_current_time`, and `end_conversation` asynchronously; the conversation continues while tools run
+8. **Long conversations**: Nova Sonic caps a model connection at about 8 minutes; Strands restarts it in the background at 7 minutes and carries the conversation over
+
+### WebSocket protocol
+
+The browser and the agent exchange JSON text frames (see the docstring in `agent/strands_agent.py`):
+
+| Direction | Message | Purpose |
+|-----------|---------|---------|
+| Browser → agent | `{"type": "audio", "audio": "<base64 PCM16>"}` | 64 ms of 16 kHz mono microphone audio |
+| Browser → agent | `{"type": "text", "text": "..."}` | Typed input, used by the suggested prompts |
+| Agent → browser | `bidi_audio_delta` | Base64 PCM16 speech, with `sample_rate` |
+| Agent → browser | `bidi_transcript_delta` / `bidi_transcript_block` | Streaming and final transcripts, keyed by `content_id` and `role` |
+| Agent → browser | `bidi_barge_in` | User interrupted: stop playback |
+| Agent → browser | `bidi_response_start` / `bidi_response_stop` | Model response boundaries (loading states) |
+| Agent → browser | `bidi_tool_use_blocks` | Names of tools being called |
+| Agent → browser | `bidi_usage` | Token usage |
+| Agent → browser | `bidi_connection_start` / `_restart` / `_stop` | Model connection lifecycle; `_stop` follows `end_conversation` |
+
+The agent validates browser input (frame size, base64, text length) and only forwards JSON-safe `bidi_*` events.
 
 ### Architecture Diagram
 
@@ -31,21 +51,19 @@ This guide explains the technical architecture, design decisions, and project st
 
 ## Stack Architecture
 
-The application is deployed as four CloudFormation stacks:
+The application is deployed as three CloudFormation stacks. Each name ends with the deployment region, for example `AgentCoreNovaSonicBidiRuntime-us-east-1`:
 
 | Stack Name | Purpose | Key Resources | Update Frequency |
 |------------|---------|---------------|------------------|
-| **AgentCoreNovaSonicBidiInfra** | Build infrastructure | ECR Repository, S3 Code Bucket, CodeBuild Project, IAM Roles | Rarely (initial setup) |
-| **AgentCoreNovaSonicBidiAuth** | Authentication | Cognito User Pool, User Pool Client, Identity Pool, Authenticated IAM Role | Rarely (auth config changes) |
-| **AgentCoreNovaSonicBidiRuntime** | Agent runtime with WebSocket | AgentCore Runtime with Container Deployment, WebSocket Protocol, IAM Authentication | Frequently (agent code updates) |
-| **AgentCoreNovaSonicBidiFrontend** | Web UI | S3 Bucket, CloudFront Distribution, React Voice UI | Frequently (UI updates) |
+| **AgentCoreNovaSonicBidiAuth-&lt;region&gt;** | Authentication | Cognito User Pool, User Pool Client, Identity Pool, Authenticated IAM Role | Rarely (auth config changes) |
+| **AgentCoreNovaSonicBidiRuntime-&lt;region&gt;** | Agent runtime with WebSocket | AgentCore Runtime (direct code deployment, Python 3.13), agent code zip asset, execution role | Frequently (agent code updates) |
+| **AgentCoreNovaSonicBidiFrontend-&lt;region&gt;** | Web UI | S3 Bucket, CloudFront Distribution, React Voice UI | Frequently (UI updates) |
 
-### Why Four Stacks?
+### Why Three Stacks?
 
 **Separation of Concerns:**
-- **Infrastructure stack** contains resources that rarely change (ECR, S3, IAM roles)
 - **Auth stack** contains authentication resources that rarely change (Cognito)
-- **Runtime stack** changes when agent code updates
+- **Runtime stack** changes when agent code updates, and owns the agent's execution role
 - **Frontend stack** changes when UI updates
 
 **Benefits:**
@@ -61,20 +79,18 @@ The application is deployed as four CloudFormation stacks:
 ```
 project-root/
 ├── agent/                              # Agent runtime code
-│   ├── strands_agent.py                # BidiAgent implementation (Strands framework)
-│   ├── requirements.txt                # Python dependencies
-│   ├── Dockerfile                      # ARM64 container definition
+│   ├── strands_agent.py                # FastAPI WebSocket server + Strands BidiAgent and tools
+│   ├── requirements.in                 # Direct Python dependencies (edit this)
+│   ├── requirements.txt                # Pinned dependencies (generated with uv pip compile)
+│   ├── tests/smoke_test.py             # Scripted WebSocket smoke test, no microphone needed
 │   └── venv/                           # Python virtual environment (gitignored)
 │
 ├── cdk/                                # Infrastructure as Code
 │   ├── bin/
 │   │   └── app.ts                      # CDK app entry point
 │   ├── lib/
-│   │   ├── infra-stack.ts              # Build infrastructure (S3, IAM)
 │   │   ├── auth-stack.ts               # Cognito User Pool, Identity Pool, IAM roles
-│   │   ├── runtime-stack.ts            # AgentCore runtime with WebSocket
-│   │   ├── build-trigger-stack.ts      # CodeBuild trigger Lambda
-│   │   ├── build-waiter-function.ts    # Build completion waiter
+│   │   ├── runtime-stack.ts            # Agent code asset, execution role, AgentCore runtime
 │   │   └── frontend-stack.ts           # CloudFront + S3
 │   ├── cdk.json                        # CDK configuration
 │   ├── cdk.out/                        # CDK synthesis output (gitignored)
@@ -84,18 +100,17 @@ project-root/
 │
 ├── frontend/                           # React voice UI (Vite)
 │   ├── src/
-│   │   ├── App.tsx                     # Main voice UI component
-│   │   ├── App.css                     # Main component styles
-│   │   ├── index.css                   # Global styles
+│   │   ├── App.tsx                     # Cloudscape voice UI (chat bubbles, prompts, dark mode)
 │   │   ├── favicon.ico                 # Application favicon
 │   │   ├── AuthModal.tsx               # Sign in/sign up modal
 │   │   ├── hooks/
-│   │   │   └── useVoiceAgent.ts        # Voice agent WebSocket hook
-│   │   ├── components/                 # Reusable UI components
-│   │   ├── websocket-presigned.ts      # WebSocket with SigV4 presigned URLs
+│   │   │   └── useVoiceAgent.ts        # Mic, playback, WebSocket and transcript state
+│   │   ├── audio/
+│   │   │   ├── capture-processor.worklet.js   # Resample mic to 16 kHz PCM16 frames
+│   │   │   └── playback-processor.worklet.js  # Gapless ring-buffer playback, barge-in clear
+│   │   ├── websocket-presigned.ts      # WebSocket protocol and SigV4 presigned URLs
 │   │   ├── aws-credentials.ts          # Cognito Identity Pool credential management
 │   │   ├── auth.ts                     # Cognito User Pool authentication
-│   │   ├── audio-processor.worklet.ts  # Audio processing worklet
 │   │   └── main.tsx                    # React entry point
 │   ├── index.html                      # HTML entry point
 │   ├── debug.html                      # Debug console for local testing
@@ -116,6 +131,7 @@ project-root/
 │   └── architecture_diagram.svg        # Architecture diagram
 │
 ├── scripts/
+│   ├── package_agent.py                # Builds the arm64 Python code zip for the agent (uv, no Docker)
 │   ├── build-frontend.ps1              # Builds React app with config injection (Windows)
 │   └── build-frontend.sh               # Builds React app with config injection (macOS/Linux)
 │
@@ -156,29 +172,23 @@ agentcore launch
 
 Both approaches create the same AgentCore runtime, but CDK provides more control over the complete application stack.
 
-### Why Container Deployment?
+### Why Direct Code Deployment?
 
-AgentCore supports two deployment methods: container-based (ECR) and direct code upload (S3 ZIP). This demo uses container deployment for WebSocket support:
+AgentCore Runtime runs agents either from a container image (ECR) or from a code zip on a managed language runtime (direct code deployment). This sample uses direct code deployment:
 
-**Benefits:**
-- **WebSocket Protocol**: Required for real-time bidirectional voice streaming
-- **Production-ready**: Suitable for voice applications requiring low latency
-- **Consistent environment**: Container ensures dependencies are pre-installed
-- **Better for voice**: Real-time audio requires persistent connections
-- **Reproducible builds**: Same container works everywhere
+- **No build pipeline**: no Dockerfile, ECR repository, CodeBuild project, or build-waiter Lambda
+- **Fast updates**: a code change redeploys in under a minute instead of waiting for an image build
+- **Managed runtime**: AgentCore patches the Python 3.13 runtime (Amazon Linux 2023, arm64); you keep dependencies up to date
+- **Higher session creation rate**: 25 new sessions per second, compared with 1.6 for container deployments
+- **WebSocket support**: same contract as containers (`/ws` and `/ping` on port 8080)
 
-**Trade-offs:**
-- Longer deployment time (~10 minutes vs ~30 seconds for direct code)
-- Requires CodeBuild for container compilation
-- More complex infrastructure
+`scripts/package_agent.py` builds the zip with uv from arm64 Linux wheels and writes POSIX permissions, so it works from Windows, macOS, or Linux without Docker. CDK runs it as a local bundling step for the runtime stack's code asset.
 
-**When to use direct code upload:**
-- Simple text-based agents
-- HTTP request/response pattern
-- Rapid prototyping
-- No WebSocket requirements
-
-**Architecture Note:** This demo uses WebSocket protocol for real-time bidirectional voice streaming with Amazon Nova 2 Sonic, requiring container deployment. Direct code upload (S3 ZIP) is not supported for WebSocket-based agents.
+**Limits and trade-offs:**
+- Zip size: 250 MB zipped, 750 MB unzipped (this agent is about 44 MB and 113 MB)
+- Every dependency needs a prebuilt arm64 Linux wheel
+- Use a container instead if you need system packages or more than 750 MB of dependencies
+- An existing runtime can't switch between container and code artifacts; changing type means creating a new runtime
 
 ### Why ARM64?
 
@@ -220,27 +230,24 @@ The `deploy-all.ps1` script orchestrates the complete deployment:
 1. **Verify AWS credentials** (checks AWS CLI configuration)
 2. **Check AWS CLI version** (requires v2.31.13+ for AgentCore support)
 3. **Check AgentCore availability** (verifies service is available in your configured region)
+   and **Nova 2.5 Sonic availability** in `BEDROCK_REGION`, plus that `uv` is installed
 4. **Install CDK dependencies** (cdk/node_modules)
 5. **Install frontend dependencies** (frontend/node_modules, includes AWS SDK for Cognito Identity and Bedrock AgentCore)
 6. **Create placeholder frontend build** (for initial deployment)
 7. **Bootstrap CDK environment** (sets up CDK deployment resources in your AWS account/region)
-8. **Deploy AgentCoreNovaSonicBidiInfra** - Creates infrastructure resources:
-   - S3 bucket for agent code storage
-   - IAM role for AgentCore runtime
-9. **Deploy AgentCoreNovaSonicBidiAuth** - Creates authentication resources:
+8. **Deploy AgentCoreNovaSonicBidiAuth-&lt;region&gt;** - Creates authentication resources:
     - Cognito User Pool (email/password)
     - User Pool Client for frontend
     - Cognito Identity Pool for AWS credentials
     - Authenticated IAM Role with Bedrock AgentCore permissions
     - Password policy (min 8 chars, uppercase, lowercase, digit)
-10. **Deploy AgentCoreNovaSonicBidiRuntime** - Deploys agent with IAM authentication:
-    - Packages agent code as ZIP with ARM64 dependencies
-    - Uploads ZIP to S3
-    - Triggers CodeBuild to build Docker container
-    - Waits for build completion
-    - Creates AgentCore runtime with container image
-    - Uses default IAM SigV4 authentication (~10 minutes)
-11. **Build frontend with AgentCore ARN and Cognito config, then deploy AgentCoreNovaSonicBidiFrontend**:
+9. **Deploy AgentCoreNovaSonicBidiRuntime-&lt;region&gt;** - Deploys the agent:
+    - Packages the agent and arm64 Python 3.13 dependencies as a zip with uv
+    - Uploads the zip as a CDK asset
+    - Creates the execution role and the AgentCore Runtime from the zip (under a minute)
+    - Uses default IAM SigV4 inbound authentication
+10. **Remove the legacy container stack** (AgentCoreNovaSonicBidiInfra-&lt;region&gt;) if it exists from an earlier version
+11. **Build frontend with AgentCore ARN and Cognito config, then deploy AgentCoreNovaSonicBidiFrontend-&lt;region&gt;**:
     - Retrieves AgentCore Runtime ARN and Cognito config (User Pool, Identity Pool) from stack outputs
     - Builds React app with injected configuration
     - S3 bucket for static hosting
@@ -255,8 +262,8 @@ The `deploy-all.ps1` script orchestrates the complete deployment:
 4. User initiates voice conversation in React UI
 5. Frontend establishes WebSocket connection to AgentCore with SigV4 signing using AWS credentials
 6. AgentCore validates IAM credentials (SigV4 signature)
-7. AgentCore executes agent in isolated container (microVM)
-8. Agent processes audio using Strands framework + Amazon Nova Sonic
+7. AgentCore starts the agent in an isolated microVM for the session
+8. Agent processes audio using Strands framework + Amazon Nova 2.5 Sonic
 9. Bidirectional audio streaming between browser and agent via WebSocket
 
 ---
@@ -274,15 +281,15 @@ The `deploy-all.ps1` script orchestrates the complete deployment:
 - **IAM SigV4 Authentication**: Uses AWS Signature Version 4 for WebSocket authentication (see [AgentCore Authentication Guide](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-authentication.html))
 
 ### 2. Agent (`agent/strands_agent.py`)
-- Built with Strands Agents framework
-- Uses Amazon Nova 2 Sonic (bidirectional voice model)
-- Includes `calculate_expression` and `get_weather` tools
+- Built with Strands Agents `BidiAgent` (`strands.bidi`, GA since Strands 1.6x)
+- Uses Amazon Nova 2.5 Sonic (`BedrockNovaSonicModel`, 16 kHz in, 24 kHz out)
+- Tools: `calculate_expression` (safe AST arithmetic), `get_weather` (Open-Meteo, no API key), `get_current_time`, `end_conversation`
 - FastAPI WebSocket server for real-time voice streaming
 
 ### 3. WebSocket Deployment
 - ARM64 architecture (native AgentCore support)
-- Python 3.13 runtime
-- Container-based deployment for WebSocket support
+- Python 3.13 runtime (Strands' Nova Sonic support needs 3.12+)
+- Direct code deployment (zip on the managed Python 3.13 runtime) with WebSocket support
 - FastAPI server with bidirectional streaming
 - Real-time audio processing with Nova Sonic
 
@@ -295,14 +302,14 @@ The `deploy-all.ps1` script orchestrates the complete deployment:
 
 ### 5. IAM Permissions
 The execution role includes:
-- Bedrock model invocation
-- ECR image access
+- `bedrock:InvokeModel` on Amazon Nova Sonic models only (this action authorizes `InvokeModelWithBidirectionalStream`)
+- `s3:GetObject` on this agent's code zip only
 - CloudWatch Logs & Metrics
 - X-Ray tracing
 - AgentCore Identity (workload access tokens)
 
 ### 6. Built-in Observability
-- **CloudWatch Logs:** `/aws/bedrock-agentcore/runtimes/nova_sonic_bidi_agent-*`
+- **CloudWatch Logs:** `/aws/bedrock-agentcore/runtimes/nova_sonic_voice_agent-*`
 - **X-Ray Tracing:** Distributed tracing enabled
 - **CloudWatch Metrics:** Custom metrics in `bedrock-agentcore` namespace
 
@@ -317,7 +324,7 @@ The execution role includes:
 2. **Credential vending**: Cognito Identity Pool provides temporary AWS credentials
 3. **Request signing**: WebSocket requests signed with SigV4
 4. **IAM authorization**: AgentCore validates IAM credentials
-5. **Least privilege**: Authenticated role has minimal Bedrock AgentCore permissions
+5. **Least privilege**: The authenticated role can only invoke this sample's runtime (`runtime/nova_sonic_voice_agent-*`)
 
 ### Network Security
 
@@ -329,7 +336,6 @@ The execution role includes:
 ### Runtime Security
 
 - AgentCore Runtime runs in isolated microVMs
-- Container images stored securely in ECR
 - Code stored securely in S3 with encryption
 - CloudWatch logs for audit trail
 
@@ -352,8 +358,8 @@ The execution role includes:
 - Real-time audio processing
 
 **Cold start:**
-- Container-based deployment has ~2-3 second cold start
-- Subsequent requests are fast (container stays warm)
+- Each session starts its own microVM; the agent is listening within a few seconds
+- AgentCore keeps the session's microVM for the length of the WebSocket connection
 
 ### Scalability
 

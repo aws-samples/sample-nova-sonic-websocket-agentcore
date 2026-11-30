@@ -45,7 +45,7 @@ This means CDK hasn't been set up in your AWS account/region yet. The deployment
 
 ```bash
 cd cdk
-npx cdk bootstrap --no-cli-pager
+npx cdk bootstrap
 ```
 
 **Region-specific bootstrap**: CDK bootstrap is required once per AWS account/region combination.
@@ -54,7 +54,6 @@ npx cdk bootstrap --no-cli-pager
 
 Check all stack statuses:
 ```bash
-aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiInfra-<region> --query "Stacks[0].StackStatus" --no-cli-pager
 aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth-<region> --query "Stacks[0].StackStatus" --no-cli-pager
 aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime-<region> --query "Stacks[0].StackStatus" --no-cli-pager
 aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiFrontend-<region> --query "Stacks[0].StackStatus" --no-cli-pager
@@ -116,7 +115,7 @@ If the frontend shows 401 errors:
 **What it means**: The WebSocket connection dropped without a proper close frame from the server. This is the browser's way of saying "the server didn't tell me why it closed."
 
 **Common causes**:
-1. **Agent container crashed on startup** (most common)
+1. **Agent crashed on startup** (most common: a missing dependency or a syntax error)
    - Missing Python dependencies
    - Import errors in agent code
    - Syntax errors
@@ -132,7 +131,7 @@ If the frontend shows 401 errors:
 
 ```bash
 # Get your runtime ID from the stack output
-RUNTIME_ARN=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager)
+RUNTIME_ARN=$(aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime-<region> --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager)
 
 # Extract runtime ID (format: arn:aws:bedrock-agentcore:region:account:runtime/runtime-id)
 RUNTIME_ID=$(echo $RUNTIME_ARN | cut -d'/' -f2)
@@ -143,7 +142,7 @@ aws logs tail "/aws/bedrock-agentcore/runtimes/${RUNTIME_ID}-DEFAULT" --follow -
 
 **Windows (PowerShell):**
 ```powershell
-$runtimeArn = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager
+$runtimeArn = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime-<region> --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager
 $runtimeId = $runtimeArn.Split('/')[-1]
 aws logs tail "/aws/bedrock-agentcore/runtimes/${runtimeId}-DEFAULT" --follow --region us-east-1
 ```
@@ -155,20 +154,20 @@ aws logs tail "/aws/bedrock-agentcore/runtimes/${runtimeId}-DEFAULT" --follow --
 - Any Python traceback → Agent code error
 
 **Step 3: Fix the issue**:
-- Add missing dependencies to `agent/requirements.txt`
+- Add missing dependencies to `agent/requirements.in` and regenerate `requirements.txt` (`uv pip compile requirements.in --universal --python-version 3.13 -o requirements.txt`)
 - Fix syntax errors in `agent/strands_agent.py`
-- Redeploy: `cd cdk && npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager`
+- Redeploy: `cd cdk && npx cdk deploy AgentCoreNovaSonicBidiRuntime-<region>`
 
 #### Example: Missing Dependency
 
 **CloudWatch logs show:**
 ```
-ModuleNotFoundError: No module named 'pyaudio'
+ModuleNotFoundError: No module named 'httpx'
 ```
 
 **Fix:**
-1. Add `pyaudio` to `agent/requirements.txt`
-2. Redeploy: `cd cdk && npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager`
+1. Add `httpx` to `agent/requirements.in` and regenerate `agent/requirements.txt` with `uv pip compile`
+2. Redeploy: `cd cdk && npx cdk deploy AgentCoreNovaSonicBidiRuntime-<region>`
 
 ### "Connection closed: Agent error: {error message}" (code 1011)
 
@@ -187,7 +186,7 @@ ModuleNotFoundError: No module named 'pyaudio'
 
 | Code | Meaning | When it happens | What to do |
 |------|---------|-----------------|------------|
-| 1006 | Abnormal closure | Container crashes **before** accepting WebSocket | Check CloudWatch logs for startup errors |
+| 1006 | Abnormal closure | Agent crashes **before** accepting WebSocket | Check CloudWatch logs for startup errors |
 | 1011 | Internal error | Agent crashes **during** operation | Read the error message in the UI |
 
 **Remember**: Code 1006 means "check CloudWatch logs" - the real error is in the logs, not in the browser.
@@ -211,7 +210,7 @@ Common codes you might see:
 
 Check CloudWatch logs:
 ```bash
-aws logs tail /aws/bedrock-agentcore/runtimes/nova_sonic_bidi_agent-* --follow --no-cli-pager
+aws logs tail /aws/bedrock-agentcore/runtimes/nova_sonic_voice_agent-* --follow --no-cli-pager
 ```
 
 Common issues:
@@ -220,21 +219,45 @@ Common issues:
 - Invalid model ID or region
 - IAM permission issues
 
+### "Agent artifact type cannot be updated"
+
+AgentCore can't switch an existing runtime between a container image and a code zip. This happens when upgrading from the container-based version of this sample by deploying only the runtime stack. Run `deploy-all`, which creates a new runtime under a new name and migrates the other stacks. See [Upgrading from the Container-Based Version](DEPLOYMENT.md#upgrading-from-the-container-based-version).
+
 ### "Code upload failed"
 
 Redeploy runtime stack - it will re-upload the code:
 ```bash
 cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiRuntime --no-cli-pager
+npx cdk deploy AgentCoreNovaSonicBidiRuntime-<region>
 ```
 
 ### Agent responds slowly or times out
 
 Check:
-1. Model region matches your deployment region
+1. `BEDROCK_REGION` is close to your deployment region and offers Nova 2.5 Sonic
 2. Network connectivity to Bedrock API
 3. CloudWatch logs for API errors
-4. Tool execution time (if using custom tools)
+4. Tool execution time (if using custom tools); prefer `async def` tools for network calls
+
+### Nova 2.5 Sonic: "AccessDeniedException" or "ValidationException: model identifier is invalid"
+
+The agent connects but never answers, and the logs show an error when the Nova Sonic stream opens.
+
+1. Confirm the model exists in `BEDROCK_REGION`:
+   ```bash
+   aws bedrock get-foundation-model --model-identifier amazon.nova-2-5-sonic --region us-east-1
+   ```
+2. Check that model access is enabled for Amazon Nova models in the Bedrock console for that region.
+3. Make sure `MODEL_ID` and `BEDROCK_REGION` match in `cdk/lib/runtime-stack.ts` (cloud) or your environment (local).
+4. To roll back to Nova 2 Sonic, set `MODEL_ID` to `amazon.nova-2-sonic-v1:0`. The IAM policy covers both.
+
+### The assistant states a value before the tool result arrives
+
+Nova 2.5 Sonic calls tools asynchronously and can keep talking while a tool runs. The system prompt in `agent/strands_agent.py` tells it not to guess tool values; keep that instruction if you edit the prompt.
+
+### Conversations longer than 8 minutes
+
+Nova Sonic limits one model connection to about 8 minutes. Strands restarts the connection at 7 minutes (`bidi_connection_restart` in the debug console) and carries the conversation over. If a restart lands mid-sentence, the event has `turn_interrupted: true`.
 
 ---
 
@@ -276,7 +299,7 @@ VITE_WS_DEBUG=true
 cd frontend
 npm run build
 cd ..\cdk
-npx cdk deploy AgentCoreNovaSonicBidiFrontend --no-cli-pager
+npx cdk deploy AgentCoreNovaSonicBidiFrontend-<region>
 ```
 
 **macOS/Linux (Bash):**
@@ -284,7 +307,7 @@ npx cdk deploy AgentCoreNovaSonicBidiFrontend --no-cli-pager
 cd frontend
 npm run build
 cd ../cdk
-npx cdk deploy AgentCoreNovaSonicBidiFrontend --no-cli-pager
+npx cdk deploy AgentCoreNovaSonicBidiFrontend-<region>
 ```
 
 **For local development:**
@@ -319,19 +342,25 @@ Just restart the `dev-local` script - the debug setting in `.env.local` is autom
 Verify AgentCore Runtime ARN and Cognito config are correct:
 
 ```bash
-aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager
-aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='Region'].OutputValue" --output text --no-cli-pager
-aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text --no-cli-pager
-aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text --no-cli-pager
-aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='IdentityPoolId'].OutputValue" --output text --no-cli-pager
+aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime-<region> --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager
+aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime-<region> --query "Stacks[0].Outputs[?OutputKey=='Region'].OutputValue" --output text --no-cli-pager
+aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth-<region> --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text --no-cli-pager
+aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth-<region> --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text --no-cli-pager
+aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth-<region> --query "Stacks[0].Outputs[?OutputKey=='IdentityPoolId'].OutputValue" --output text --no-cli-pager
 ```
 
 ### Microphone not working
 
 1. Check browser permissions (allow microphone access)
-2. Try a different browser
-3. Check browser console for errors
-4. Verify HTTPS connection (required for microphone access)
+2. Check browser console for errors
+3. Verify HTTPS or `localhost` (browsers only allow the microphone on secure origins)
+4. Open `debug.html` and check that "Messages Sent" increases about 15 times per second while you talk (one 64 ms frame each)
+
+The capture worklet runs at the device's native sample rate and resamples to 16 kHz itself, which avoids the Firefox "different sample-rate" error that older versions of this sample hit.
+
+### The assistant keeps talking after I interrupt
+
+Barge-in clears the playback buffer when the agent sends `bidi_barge_in`. If speech continues, check the debug console for that event. Using speakers without echo cancellation can also make the model hear itself; headphones avoid this.
 
 ---
 

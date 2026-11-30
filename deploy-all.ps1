@@ -86,35 +86,29 @@ if ($LASTEXITCODE -ne 0) {
 }
 Write-Host "      ✓ AgentCore is available in $currentRegion" -ForegroundColor Green
 
-# Step 4: Update Dockerfile with current region
-Write-Host "`n[4/11] Updating Dockerfile with current region..." -ForegroundColor Yellow
-Write-Host "      (Setting AWS_REGION and AWS_DEFAULT_REGION to $currentRegion in agent/Dockerfile)" -ForegroundColor Gray
-
-$dockerfilePath = "agent/Dockerfile"
-if (Test-Path $dockerfilePath) {
-    $dockerfileContent = Get-Content $dockerfilePath -Raw
-    
-    # Replace both AWS_REGION and AWS_DEFAULT_REGION with current region
-    $dockerfileContent = $dockerfileContent -replace 'AWS_REGION=[\w-]+', "AWS_REGION=$currentRegion"
-    $dockerfileContent = $dockerfileContent -replace 'AWS_DEFAULT_REGION=[\w-]+', "AWS_DEFAULT_REGION=$currentRegion"
-    
-    # Write back to file
-    Set-Content -Path $dockerfilePath -Value $dockerfileContent -NoNewline
-    Write-Host "      ✓ Updated Dockerfile with region: $currentRegion" -ForegroundColor Green
+# Step 4: Check Nova 2.5 Sonic availability (AgentCore sets AWS_REGION in the container itself)
+Write-Host "`n[4/11] Checking Nova 2.5 Sonic availability..." -ForegroundColor Yellow
+# Must match BEDROCK_REGION and MODEL_ID in cdk/lib/runtime-stack.ts
+$bedrockRegion = "us-east-1"
+$modelId = "amazon.nova-2-5-sonic"
+aws bedrock get-foundation-model --model-identifier $modelId --region $bedrockRegion --query "modelDetails.modelId" --output text 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "      ⚠ Could not find $modelId in $bedrockRegion. Check model access in the Bedrock console." -ForegroundColor Yellow
 } else {
-    Write-Host "      ⚠ Dockerfile not found at $dockerfilePath, skipping region update..." -ForegroundColor Yellow
+    Write-Host "      ✓ $modelId is available in $bedrockRegion" -ForegroundColor Green
 }
 
-# Step 5: Install CDK dependencies
+# Step 5: Install CDK dependencies (always, so upgrades in package.json are picked up)
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+    Write-Host "`n❌ uv is required to package the agent (https://docs.astral.sh/uv/)" -ForegroundColor Red
+    Write-Host "   Install it with: winget install astral-sh.uv" -ForegroundColor Cyan
+    exit 1
+}
 Write-Host "`n[5/11] Installing CDK dependencies..." -ForegroundColor Yellow
 Write-Host "      (Installing AWS CDK libraries and TypeScript packages for infrastructure code)" -ForegroundColor Gray
-if (-not (Test-Path "cdk/node_modules")) {
-    Push-Location cdk
-    npm install
-    Pop-Location
-} else {
-    Write-Host "      CDK dependencies already installed, skipping..." -ForegroundColor Gray
-}
+Push-Location cdk
+npm install --no-fund --no-audit --loglevel=error
+Pop-Location
 
 # Step 6: Install frontend dependencies
 Write-Host "`n[6/11] Installing frontend dependencies..." -ForegroundColor Yellow
@@ -144,7 +138,7 @@ Write-Host "`n[8/11] Bootstrapping CDK environment..." -ForegroundColor Yellow
 Write-Host "      (Setting up CDK deployment resources in your AWS account/region)" -ForegroundColor Gray
 Push-Location cdk
 $timestamp = Get-Date -Format "yyyyMMddHHmmss"
-npx cdk bootstrap --output "cdk.out.$timestamp" --no-cli-pager
+npx cdk bootstrap --output "cdk.out.$timestamp"
 Pop-Location
 
 if ($LASTEXITCODE -ne 0) {
@@ -152,28 +146,12 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# Step 8: Deploy infrastructure stack
-Write-Host "`n[9/11] Deploying infrastructure stack..." -ForegroundColor Yellow
-Write-Host "      (Creating ECR repository, CodeBuild project, S3 bucket, and IAM roles)" -ForegroundColor Gray
-Write-Host "      Note: Nova Sonic model calls use BEDROCK_REGION=us-east-1 by default." -ForegroundColor Gray
-Write-Host "      To change, update BEDROCK_REGION in cdk/lib/runtime-stack.ts before deploying." -ForegroundColor Gray
-Write-Host "      See supported regions: https://docs.aws.amazon.com/bedrock/latest/userguide/models-regions.html" -ForegroundColor Gray
-Push-Location cdk
-$timestamp = Get-Date -Format "yyyyMMddHHmmss"
-npx cdk deploy AgentCoreNovaSonicBidiInfra-$currentRegion --output "cdk.out.$timestamp" --no-cli-pager --require-approval never
-Pop-Location
-
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "Infrastructure deployment failed" -ForegroundColor Red
-    exit 1
-}
-
-# Step 9: Deploy auth stack
-Write-Host "`n[10/11] Deploying authentication stack..." -ForegroundColor Yellow
+# Step 8: Deploy auth stack
+Write-Host "`n[9/11] Deploying authentication stack..." -ForegroundColor Yellow
 Write-Host "      (Creating Cognito User Pool with email verification and password policies)" -ForegroundColor Gray
 Push-Location cdk
 $timestamp = Get-Date -Format "yyyyMMddHHmmss"
-npx cdk deploy AgentCoreNovaSonicBidiAuth-$currentRegion --output "cdk.out.$timestamp" --no-cli-pager --require-approval never
+npx cdk deploy AgentCoreNovaSonicBidiAuth-$currentRegion --output "cdk.out.$timestamp" --require-approval never
 Pop-Location
 
 if ($LASTEXITCODE -ne 0) {
@@ -181,14 +159,30 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-# Step 10: Deploy backend stack (triggers build and waits via Lambda)
-Write-Host "`n[11/11] Deploying AgentCore backend stack..." -ForegroundColor Yellow
-Write-Host "      (Uploading agent code, building ARM64 Docker image, creating AgentCore runtime with built-in Cognito auth)" -ForegroundColor Gray
-Write-Host "      Note: CodeBuild will compile the container image - this takes 5-10 minutes" -ForegroundColor DarkGray
-Write-Host "      The deployment will pause while waiting for the build to complete..." -ForegroundColor DarkGray
+# Upgrading from the container-based version: the code runtime gets a new name and ARN, so first
+# drop the Frontend stack's old reference to the runtime ARN (CloudFormation can't change an export in use)
+aws cloudformation describe-stacks --stack-name "AgentCoreNovaSonicBidiInfra-$currentRegion" --region $currentRegion --no-cli-pager 2>&1 | Out-Null
+if ($LASTEXITCODE -eq 0) {
+    Write-Host "`n      Upgrading from the container-based version: updating the frontend stack first..." -ForegroundColor Gray
+    Push-Location cdk
+    $timestamp = Get-Date -Format "yyyyMMddHHmmss"
+    npx cdk deploy AgentCoreNovaSonicBidiFrontend-$currentRegion --output "cdk.out.$timestamp" --require-approval never
+    $upgradeExit = $LASTEXITCODE
+    Pop-Location
+    if ($upgradeExit -ne 0) {
+        Write-Host "Frontend pre-upgrade deployment failed" -ForegroundColor Red
+        exit 1
+    }
+}
+
+# Step 9: Deploy runtime stack (direct code deployment, no container build)
+Write-Host "`n[10/11] Deploying AgentCore runtime stack..." -ForegroundColor Yellow
+Write-Host "      (Packaging the agent with uv as an arm64 Python 3.13 zip, uploading it, creating the AgentCore runtime)" -ForegroundColor Gray
+Write-Host "      Note: Nova Sonic model calls use BEDROCK_REGION=us-east-1 by default." -ForegroundColor Gray
+Write-Host "      To change, update BEDROCK_REGION in cdk/lib/runtime-stack.ts before deploying." -ForegroundColor Gray
 Push-Location cdk
 $timestamp = Get-Date -Format "yyyyMMddHHmmss"
-$deployOutput = npx cdk deploy AgentCoreNovaSonicBidiRuntime-$currentRegion --output "cdk.out.$timestamp" --no-cli-pager --require-approval never 2>&1 | Tee-Object -Variable cdkOutput
+$deployOutput = npx cdk deploy AgentCoreNovaSonicBidiRuntime-$currentRegion --output "cdk.out.$timestamp" --require-approval never 2>&1 | Tee-Object -Variable cdkOutput
 Pop-Location
 
 if ($LASTEXITCODE -ne 0) {
@@ -209,6 +203,24 @@ if ($LASTEXITCODE -ne 0) {
     # Re-throw other errors
     Write-Host "Backend deployment failed" -ForegroundColor Red
     exit 1
+}
+
+# Step 10: Remove the legacy container-build stack from earlier versions of this sample
+Write-Host "`n[11/11] Checking for the legacy infrastructure stack..." -ForegroundColor Yellow
+$legacyStack = "AgentCoreNovaSonicBidiInfra-$currentRegion"
+aws cloudformation describe-stacks --stack-name $legacyStack --region $currentRegion --no-cli-pager 2>&1 | Out-Null
+if ($LASTEXITCODE -eq 0) {
+    Write-Host "      Found $legacyStack (ECR repository, CodeBuild project, source bucket) from the container-based version." -ForegroundColor Gray
+    Write-Host "      The runtime now uses direct code deployment, so deleting it..." -ForegroundColor Gray
+    aws cloudformation delete-stack --stack-name $legacyStack --region $currentRegion --no-cli-pager
+    aws cloudformation wait stack-delete-complete --stack-name $legacyStack --region $currentRegion --no-cli-pager
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "      ⚠ Could not delete $legacyStack. Delete it from the CloudFormation console." -ForegroundColor Yellow
+    } else {
+        Write-Host "      ✓ Deleted $legacyStack" -ForegroundColor Green
+    }
+} else {
+    Write-Host "      ✓ None found" -ForegroundColor Green
 }
 
 # Build and deploy frontend (after backend is complete)
@@ -253,7 +265,7 @@ if ($LASTEXITCODE -ne 0) {
 # (CDK caches asset hashes per output directory, so a new output dir ensures it picks up the latest build)
 Push-Location cdk
 $timestamp = Get-Date -Format "yyyyMMddHHmmss"
-npx cdk deploy AgentCoreNovaSonicBidiFrontend-$currentRegion --output "cdk.out.$timestamp" --no-cli-pager --require-approval never
+npx cdk deploy AgentCoreNovaSonicBidiFrontend-$currentRegion --output "cdk.out.$timestamp" --require-approval never
 Pop-Location
 
 if ($LASTEXITCODE -ne 0) {

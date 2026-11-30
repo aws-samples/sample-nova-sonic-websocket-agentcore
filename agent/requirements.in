@@ -1,0 +1,7 @@
+# Direct dependencies of the voice agent. Edit this file, then regenerate the pinned
+# requirements.txt with:
+#   uv pip compile requirements.in --universal --python-version 3.13 -o requirements.txt
+strands-agents[bidi]>=1.67.0,<2   # Bidi agent + Nova Sonic model (no PyAudio needed server-side)
+fastapi>=0.165.0                  # Web framework
+uvicorn[standard]>=0.54.0         # ASGI server (includes websockets)
+tzdata                            # IANA time zones for get_current_time in slim containers

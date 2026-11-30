@@ -68,11 +68,16 @@ export const confirmSignUp = (email: string, code: string): Promise<void> => {
   });
 };
 
-export const signIn = (email: string, password: string): Promise<string> => {
+export type SignInResult =
+  | { status: 'signed-in' }
+  /** Admin-created users sign in with a temporary password and must choose a new one. */
+  | { status: 'new-password-required'; completeNewPassword: (newPassword: string) => Promise<void> };
+
+export const signIn = (email: string, password: string): Promise<SignInResult> => {
   if (!userPool) {
     return Promise.reject(new Error('Authentication not available in local dev mode'));
   }
-  
+
   return new Promise((resolve, reject) => {
     const authenticationDetails = new AuthenticationDetails({
       Username: email,
@@ -85,13 +90,20 @@ export const signIn = (email: string, password: string): Promise<string> => {
     });
 
     cognitoUser.authenticateUser(authenticationDetails, {
-      onSuccess: (result) => {
-        const idToken = result.getIdToken().getJwtToken();
-        resolve(idToken);
-      },
-      onFailure: (err) => {
-        reject(err);
-      },
+      onSuccess: () => resolve({ status: 'signed-in' }),
+      onFailure: (err) => reject(err),
+      newPasswordRequired: () =>
+        resolve({
+          status: 'new-password-required',
+          completeNewPassword: (newPassword: string) =>
+            new Promise<void>((done, fail) => {
+              // No attribute changes: the admin set the email, and it isn't writable here.
+              cognitoUser.completeNewPasswordChallenge(newPassword, {}, {
+                onSuccess: () => done(),
+                onFailure: (err) => fail(err),
+              });
+            }),
+        }),
     });
   });
 };

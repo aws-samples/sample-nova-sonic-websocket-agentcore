@@ -110,27 +110,35 @@ if (-not (Test-Path "frontend/localhost.pem") -or -not (Test-Path "frontend/loca
     Write-Host "      ✓ Certificate already exists" -ForegroundColor Green
 }
 
-# Step 5: Check Python availability
-Write-Host "`n[5/8] Checking Python installation..." -ForegroundColor Yellow
-Write-Host "      (Required for running the agent locally)" -ForegroundColor Gray
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-    Write-Host "      ❌ Python 3.8+ is required but not installed" -ForegroundColor Red
+# Step 5: Check uv (Python package manager) and Nova 2.5 Sonic access
+Write-Host "`n[5/8] Checking uv and model access..." -ForegroundColor Yellow
+Write-Host "      (uv installs Python 3.13 and the agent dependencies)" -ForegroundColor Gray
+if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
+    Write-Host "      ❌ uv is required but not installed" -ForegroundColor Red
     Write-Host ""
-    Write-Host "      Please install Python 3.8 or later:" -ForegroundColor Yellow
-    Write-Host "        https://www.python.org/downloads/" -ForegroundColor Cyan
+    Write-Host "      Install uv, then re-run this script:" -ForegroundColor Yellow
+    Write-Host "        winget install astral-sh.uv" -ForegroundColor Cyan
+    Write-Host "        https://docs.astral.sh/uv/getting-started/installation/" -ForegroundColor Gray
     exit 1
 }
+Write-Host "      ✓ $(uv --version)" -ForegroundColor Green
 
-$pythonVersion = python --version 2>&1
-Write-Host "      ✓ $pythonVersion" -ForegroundColor Green
+$bedrockRegion = if ($env:BEDROCK_REGION) { $env:BEDROCK_REGION } else { "us-east-1" }
+$modelId = if ($env:MODEL_ID) { $env:MODEL_ID } else { "amazon.nova-2-5-sonic" }
+aws bedrock get-foundation-model --model-identifier $modelId --region $bedrockRegion --query "modelDetails.modelId" --output text 2>&1 | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "      ⚠ Could not find $modelId in $bedrockRegion. Check model access in the Bedrock console." -ForegroundColor Yellow
+} else {
+    Write-Host "      ✓ $modelId is available in $bedrockRegion" -ForegroundColor Green
+}
 
 # Step 6: Check Node.js availability
 Write-Host "`n[6/8] Checking Node.js installation..." -ForegroundColor Yellow
 Write-Host "      (Required for frontend development server)" -ForegroundColor Gray
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Host "      ❌ Node.js 18+ is required but not installed" -ForegroundColor Red
+    Write-Host "      ❌ Node.js 22+ is required but not installed" -ForegroundColor Red
     Write-Host ""
-    Write-Host "      Please install Node.js 18 or later:" -ForegroundColor Yellow
+    Write-Host "      Please install Node.js 22 or later:" -ForegroundColor Yellow
     Write-Host "        https://nodejs.org/en/download/" -ForegroundColor Cyan
     exit 1
 }
@@ -141,28 +149,25 @@ Write-Host "      ✓ Node.js $nodeVersion" -ForegroundColor Green
 # Step 7: Install dependencies
 Write-Host "`n[7/8] Installing dependencies..." -ForegroundColor Yellow
 
-# Install agent dependencies if needed
-Write-Host "      Installing agent dependencies..." -ForegroundColor Gray
-Write-Host "      (bedrock-agentcore for local HTTP server, strands-agents framework, boto3 for AWS)" -ForegroundColor DarkGray
-if (-not (Test-Path "agent/venv")) {
-    Write-Host "      Creating Python virtual environment and installing dependencies..." -ForegroundColor DarkGray
-    Push-Location agent
-    python -m venv venv
-    & "venv/Scripts/Activate.ps1"
-    pip install -r requirements.txt
-    Pop-Location
-} else {
-    Write-Host "      Virtual environment already exists" -ForegroundColor DarkGray
+# Sync agent dependencies on every run so the venv always matches requirements.txt
+Write-Host "      Syncing agent dependencies with uv..." -ForegroundColor Gray
+Push-Location agent
+if (-not (Test-Path "venv/Scripts/python.exe")) {
+    uv venv venv --python 3.13 --quiet
 }
+uv pip sync requirements.txt --python venv/Scripts/python.exe --quiet
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "      ❌ Failed to install agent dependencies" -ForegroundColor Red
+    Pop-Location
+    exit 1
+}
+Pop-Location
+Write-Host "      ✓ Agent dependencies installed" -ForegroundColor Green
 
 # Install frontend dependencies if needed
 Write-Host "      Installing frontend dependencies..." -ForegroundColor Gray
 Push-Location frontend
-if (-not (Test-Path "node_modules")) {
-    npm install
-} else {
-    Write-Host "      Frontend dependencies already installed" -ForegroundColor DarkGray
-}
+npm install --no-fund --no-audit --loglevel=error
 Pop-Location
 
 # Create local environment file for frontend
@@ -202,13 +207,11 @@ Write-Host ""
 
 # Start AgentCore backend in background
 Push-Location agent
-& "venv/Scripts/Activate.ps1"
 $backendJob = Start-Job -ScriptBlock {
     Set-Location $using:PWD
-    & "venv/Scripts/Activate.ps1"
     # Set UTF-8 encoding for Python to handle Unicode characters properly on Windows
     $env:PYTHONIOENCODING = "utf-8"
-    python strands_agent.py 2>&1
+    & "venv/Scripts/python.exe" strands_agent.py 2>&1
 }
 Pop-Location
 

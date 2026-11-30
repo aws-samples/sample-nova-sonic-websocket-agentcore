@@ -1,6 +1,4 @@
 !jest.config.js
-!cdk/lib/build-waiter-handler/index.js
-!frontend/src/audio-processor.worklet.js
 *.d.ts
 node_modules
 
@@ -89,3 +87,5 @@ samconfig.toml
 coverage/
 .nyc_output/
 *.lcov
+# TypeScript incremental build info
+*.tsbuildinfo
