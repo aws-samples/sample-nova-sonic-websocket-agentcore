@@ -82,31 +82,27 @@ if [ $? -ne 0 ]; then
 fi
 echo -e "\033[0;32m      ✓ AgentCore is available in $CURRENT_REGION\033[0m"
 
-# Step 4: Update Dockerfile with current region
-echo -e "\n\033[0;33m[4/11] Updating Dockerfile with current region...\033[0m"
-echo -e "\033[0;90m      (Setting AWS_REGION and AWS_DEFAULT_REGION to $CURRENT_REGION in agent/Dockerfile)\033[0m"
-
-DOCKERFILE_PATH="agent/Dockerfile"
-if [ -f "$DOCKERFILE_PATH" ]; then
-    sed -i.bak "s/AWS_REGION=[a-z0-9-]*/AWS_REGION=$CURRENT_REGION/g" "$DOCKERFILE_PATH"
-    sed -i.bak "s/AWS_DEFAULT_REGION=[a-z0-9-]*/AWS_DEFAULT_REGION=$CURRENT_REGION/g" "$DOCKERFILE_PATH"
-    rm -f "${DOCKERFILE_PATH}.bak"
-    echo -e "\033[0;32m      ✓ Updated Dockerfile with region: $CURRENT_REGION\033[0m"
+# Step 4: Check Nova 2.5 Sonic availability (AgentCore sets AWS_REGION in the container itself)
+echo -e "\n\033[0;33m[4/11] Checking Nova 2.5 Sonic availability...\033[0m"
+# Must match BEDROCK_REGION and MODEL_ID in cdk/lib/runtime-stack.ts
+BEDROCK_REGION="us-east-1"
+MODEL_ID="amazon.nova-2-5-sonic"
+if aws bedrock get-foundation-model --model-identifier "$MODEL_ID" --region "$BEDROCK_REGION" > /dev/null 2>&1; then
+    echo -e "\033[0;32m      ✓ $MODEL_ID is available in $BEDROCK_REGION\033[0m"
 else
-    echo -e "\033[0;33m      ⚠ Dockerfile not found at $DOCKERFILE_PATH, skipping region update...\033[0m"
+    echo -e "\033[0;33m      ⚠ Could not find $MODEL_ID in $BEDROCK_REGION. Check model access in the Bedrock console.\033[0m"
 fi
-
-# Step 5: Install CDK dependencies
+if ! command -v uv &> /dev/null; then
+    echo -e "\033[0;31m❌ uv is required to package the agent (https://docs.astral.sh/uv/)\033[0m"
+    echo -e "\033[0;36m   Install it with: curl -LsSf https://astral.sh/uv/install.sh | sh\033[0m"
+    exit 1
+fi
+# Step 5: Install CDK dependencies (always, so upgrades in package.json are picked up)
 echo -e "\n\033[0;33m[5/11] Installing CDK dependencies...\033[0m"
 echo -e "\033[0;90m      (Installing AWS CDK libraries and TypeScript packages for infrastructure code)\033[0m"
-if [ ! -d "cdk/node_modules" ]; then
-    cd cdk
-    npm install
-    cd ..
-else
-    echo -e "\033[0;90m      CDK dependencies already installed, skipping...\033[0m"
-fi
-
+cd cdk
+npm install --no-fund --no-audit --loglevel=error
+cd ..
 # Step 6: Install frontend dependencies
 echo -e "\n\033[0;33m[6/11] Installing frontend dependencies...\033[0m"
 echo -e "\033[0;90m      (Installing React, Vite, Cognito SDK, and UI component libraries)\033[0m"
@@ -129,48 +125,46 @@ echo -e "\n\033[0;33m[8/11] Bootstrapping CDK environment...\033[0m"
 echo -e "\033[0;90m      (Setting up CDK deployment resources in your AWS account/region)\033[0m"
 cd cdk
 TIMESTAMP=$(date +%Y%m%d%H%M%S)
-npx cdk bootstrap --output "cdk.out.$TIMESTAMP" --no-cli-pager
+npx cdk bootstrap --output "cdk.out.$TIMESTAMP"
 if [ $? -ne 0 ]; then
     echo -e "\033[0;31mCDK bootstrap failed\033[0m"
     exit 1
 fi
 cd ..
 
-# Step 9: Deploy infrastructure stack
-echo -e "\n\033[0;33m[9/11] Deploying infrastructure stack...\033[0m"
-echo -e "\033[0;90m      (Creating ECR repository, CodeBuild project, S3 bucket, and IAM roles)\033[0m"
-echo -e "\033[0;90m      Note: Nova Sonic model calls use BEDROCK_REGION=us-east-1 by default.\033[0m"
-echo -e "\033[0;90m      To change, update BEDROCK_REGION in cdk/lib/runtime-stack.ts before deploying.\033[0m"
-echo -e "\033[0;90m      See supported regions: https://docs.aws.amazon.com/bedrock/latest/userguide/models-regions.html\033[0m"
-cd cdk
-TIMESTAMP=$(date +%Y%m%d%H%M%S)
-npx cdk deploy AgentCoreNovaSonicBidiInfra-$CURRENT_REGION --output "cdk.out.$TIMESTAMP" --no-cli-pager --require-approval never
-if [ $? -ne 0 ]; then
-    echo -e "\033[0;31mInfrastructure deployment failed\033[0m"
-    exit 1
-fi
-cd ..
-
-# Step 10: Deploy auth stack
-echo -e "\n\033[0;33m[10/11] Deploying authentication stack...\033[0m"
+# Step 9: Deploy auth stack
+echo -e "\n\033[0;33m[9/11] Deploying authentication stack...\033[0m"
 echo -e "\033[0;90m      (Creating Cognito User Pool with email verification and password policies)\033[0m"
 cd cdk
 TIMESTAMP=$(date +%Y%m%d%H%M%S)
-npx cdk deploy AgentCoreNovaSonicBidiAuth-$CURRENT_REGION --output "cdk.out.$TIMESTAMP" --no-cli-pager --require-approval never
+npx cdk deploy AgentCoreNovaSonicBidiAuth-$CURRENT_REGION --output "cdk.out.$TIMESTAMP" --require-approval never
 if [ $? -ne 0 ]; then
     echo -e "\033[0;31mAuth deployment failed\033[0m"
     exit 1
 fi
 cd ..
 
-# Step 11: Deploy backend stack
-echo -e "\n\033[0;33m[11/11] Deploying AgentCore backend stack...\033[0m"
-echo -e "\033[0;90m      (Uploading agent code, building ARM64 Docker image, creating AgentCore runtime with built-in Cognito auth)\033[0m"
-echo -e "\033[0;90m      Note: CodeBuild will compile the container image - this takes 5-10 minutes\033[0m"
-echo -e "\033[0;90m      The deployment will pause while waiting for the build to complete...\033[0m"
+# Upgrading from the container-based version: the code runtime gets a new name and ARN, so first
+# drop the Frontend stack's old reference to the runtime ARN (CloudFormation can't change an export in use)
+if aws cloudformation describe-stacks --stack-name "AgentCoreNovaSonicBidiInfra-$CURRENT_REGION" --region "$CURRENT_REGION" --no-cli-pager > /dev/null 2>&1; then
+    echo -e "\033[0;90m      Upgrading from the container-based version: updating the frontend stack first...\033[0m"
+    cd cdk
+    TIMESTAMP=$(date +%Y%m%d%H%M%S)
+    if ! npx cdk deploy AgentCoreNovaSonicBidiFrontend-$CURRENT_REGION --output "cdk.out.$TIMESTAMP" --require-approval never; then
+        echo -e "\033[0;31mFrontend pre-upgrade deployment failed\033[0m"
+        exit 1
+    fi
+    cd ..
+fi
+
+# Step 10: Deploy runtime stack (direct code deployment, no container build)
+echo -e "\n\033[0;33m[10/11] Deploying AgentCore runtime stack...\033[0m"
+echo -e "\033[0;90m      (Packaging the agent with uv as an arm64 Python 3.13 zip, uploading it, creating the AgentCore runtime)\033[0m"
+echo -e "\033[0;90m      Note: Nova Sonic model calls use BEDROCK_REGION=us-east-1 by default.\033[0m"
+echo -e "\033[0;90m      To change, update BEDROCK_REGION in cdk/lib/runtime-stack.ts before deploying.\033[0m"
 cd cdk
 TIMESTAMP=$(date +%Y%m%d%H%M%S)
-CDK_OUTPUT=$(npx cdk deploy AgentCoreNovaSonicBidiRuntime-$CURRENT_REGION --output "cdk.out.$TIMESTAMP" --no-cli-pager --require-approval never 2>&1)
+CDK_OUTPUT=$(npx cdk deploy AgentCoreNovaSonicBidiRuntime-$CURRENT_REGION --output "cdk.out.$TIMESTAMP" --require-approval never 2>&1)
 CDK_EXIT=$?
 echo "$CDK_OUTPUT"
 cd ..
@@ -191,6 +185,22 @@ if [ $CDK_EXIT -ne 0 ]; then
     fi
     echo -e "\033[0;31mBackend deployment failed\033[0m"
     exit 1
+fi
+
+# Step 11: Remove the legacy container-build stack from earlier versions of this sample
+echo -e "\n\033[0;33m[11/11] Checking for the legacy infrastructure stack...\033[0m"
+LEGACY_STACK="AgentCoreNovaSonicBidiInfra-$CURRENT_REGION"
+if aws cloudformation describe-stacks --stack-name "$LEGACY_STACK" --region "$CURRENT_REGION" --no-cli-pager > /dev/null 2>&1; then
+    echo -e "\033[0;90m      Found $LEGACY_STACK (ECR repository, CodeBuild project, source bucket) from the container-based version.\033[0m"
+    echo -e "\033[0;90m      The runtime now uses direct code deployment, so deleting it...\033[0m"
+    aws cloudformation delete-stack --stack-name "$LEGACY_STACK" --region "$CURRENT_REGION" --no-cli-pager
+    if aws cloudformation wait stack-delete-complete --stack-name "$LEGACY_STACK" --region "$CURRENT_REGION" --no-cli-pager; then
+        echo -e "\033[0;32m      ✓ Deleted $LEGACY_STACK\033[0m"
+    else
+        echo -e "\033[0;33m      ⚠ Could not delete $LEGACY_STACK. Delete it from the CloudFormation console.\033[0m"
+    fi
+else
+    echo -e "\033[0;32m      ✓ None found\033[0m"
 fi
 
 # Build and deploy frontend
@@ -233,7 +243,7 @@ fi
 # Deploy frontend stack
 cd cdk
 TIMESTAMP=$(date +%Y%m%d%H%M%S)
-npx cdk deploy AgentCoreNovaSonicBidiFrontend-$CURRENT_REGION --output "cdk.out.$TIMESTAMP" --no-cli-pager --require-approval never
+npx cdk deploy AgentCoreNovaSonicBidiFrontend-$CURRENT_REGION --output "cdk.out.$TIMESTAMP" --require-approval never
 if [ $? -ne 0 ]; then
     echo -e "\033[0;31mFrontend deployment failed\033[0m"
     exit 1

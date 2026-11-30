@@ -2,6 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
+import { RUNTIME_NAME } from './runtime-stack';
 
 export class AuthStack extends cdk.Stack {
     public readonly userPool: cognito.UserPool;
@@ -81,15 +82,18 @@ export class AuthStack extends cdk.Stack {
             inlinePolicies: {
                 BedrockAgentCoreAccess: new iam.PolicyDocument({
                     statements: [
+                        // Signed-in users can only open sessions on this sample's runtime
+                        // (and its endpoints).
                         new iam.PolicyStatement({
                             effect: iam.Effect.ALLOW,
                             actions: [
                                 'bedrock-agentcore:InvokeAgentRuntime',
                                 'bedrock-agentcore:InvokeAgentRuntimeWithWebSocketStream',
-                                'bedrock-agentcore:InvokeRuntime',
-                                'bedrock-agentcore:InvokeRuntimeWithResponseStream',
                             ],
-                            resources: ['*'], // Will be restricted to specific agent in production
+                            resources: [
+                                `arn:aws:bedrock-agentcore:${region}:${this.account}:runtime/${RUNTIME_NAME}-*`,
+                                `arn:aws:bedrock-agentcore:${region}:${this.account}:runtime/${RUNTIME_NAME}-*/*`,
+                            ],
                         }),
                     ],
                 }),

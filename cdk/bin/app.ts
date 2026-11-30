@@ -1,8 +1,6 @@
 #!/usr/bin/env node
-import 'source-map-support/register';
 import * as cdk from 'aws-cdk-lib';
 import { execSync } from 'child_process';
-import { AgentCoreInfraStack } from '../lib/infra-stack';
 import { AgentCoreStack } from '../lib/runtime-stack';
 import { FrontendStack } from '../lib/frontend-stack';
 import { AuthStack } from '../lib/auth-stack';
@@ -21,15 +19,6 @@ function getRegion(): string {
 const region = getRegion();
 const app = new cdk.App();
 
-// Infrastructure stack (ECR, IAM, CodeBuild, S3)
-new AgentCoreInfraStack(app, `AgentCoreNovaSonicBidiInfra-${region}`, {
-  env: {
-    account: process.env.CDK_DEFAULT_ACCOUNT,
-    region: region,
-  },
-  description: 'Nova Sonic Bidi Infrastructure: S3 code bucket and IAM roles',
-});
-
 // Auth stack (Cognito User Pool)
 const authStack = new AuthStack(app, `AgentCoreNovaSonicBidiAuth-${region}`, {
   env: {
@@ -39,8 +28,8 @@ const authStack = new AuthStack(app, `AgentCoreNovaSonicBidiAuth-${region}`, {
   description: 'Nova Sonic Bidi Authentication: Cognito User Pool for API access',
 });
 
-// Runtime stack (depends on infra and auth stacks)
-const agentStack = new AgentCoreStack(app, `AgentCoreNovaSonicBidiRuntime-${region}`, {
+// Runtime stack: agent code package, execution role and AgentCore Runtime
+new AgentCoreStack(app, `AgentCoreNovaSonicBidiRuntime-${region}`, {
   env: {
     account: process.env.CDK_DEFAULT_ACCOUNT,
     region: region,
@@ -50,7 +39,7 @@ const agentStack = new AgentCoreStack(app, `AgentCoreNovaSonicBidiRuntime-${regi
   description: 'Nova Sonic Bidi Runtime: Voice agent with bidirectional streaming',
 });
 
-// Frontend stack (depends on runtime and auth stacks)
+// Frontend stack (depends on the auth stack; the runtime ARN is injected at build time by scripts/build-frontend)
 new FrontendStack(app, `AgentCoreNovaSonicBidiFrontend-${region}`, {
   env: {
     account: process.env.CDK_DEFAULT_ACCOUNT,
@@ -59,7 +48,6 @@ new FrontendStack(app, `AgentCoreNovaSonicBidiFrontend-${region}`, {
   userPoolId: authStack.userPool.userPoolId,
   userPoolClientId: authStack.userPoolClient.userPoolClientId,
   identityPoolId: authStack.identityPool.ref,
-  agentRuntimeArn: agentStack.agentRuntimeArn,
   region: region,
   description: 'Nova Sonic Bidi Frontend: Voice interface with WebSocket streaming',
 });

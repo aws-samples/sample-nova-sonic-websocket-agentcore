@@ -10,7 +10,6 @@ interface FrontendStackProps extends cdk.StackProps {
   userPoolId: string;
   userPoolClientId: string;
   identityPoolId: string;
-  agentRuntimeArn: string;
   region: string;
 }
 
@@ -101,10 +100,6 @@ export class FrontendStack extends cdk.Stack {
       description: 'Cognito Identity Pool ID',
     });
 
-    new cdk.CfnOutput(this, 'AgentRuntimeArn', {
-      value: props.agentRuntimeArn,
-      description: 'AgentCore Runtime ARN',
-    });
 
     new cdk.CfnOutput(this, 'Region', {
       value: props.region,
