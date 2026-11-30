@@ -1,444 +1,158 @@
-# UI Customization Guide
+# Customization Guide
 
-This guide shows you how to customize the voice agent UI to match your brand and requirements.
+How to change the voice agent's UI, voice, and tools.
 
 ## Table of Contents
 
 - [About the UI](#about-the-ui)
-- [Quick Customization Examples](#quick-customization-examples)
-- [Cloudscape Resources](#cloudscape-resources)
-- [Key UI Features](#key-ui-features)
+- [UI Customization](#ui-customization)
+- [Agent Customization](#agent-customization)
+- [Testing Your Changes](#testing-your-changes)
 
 ---
 
 ## About the UI
 
-The frontend is built with [AWS Cloudscape Design System](https://cloudscape.design/), AWS's open-source design system for building intuitive web applications. While AgentCore is the focus of this demo, the UI is designed to be easily customizable.
+The frontend is a single page (`frontend/src/App.tsx`) built with the [Cloudscape Design System](https://cloudscape.design/), following its [generative AI chat pattern](https://cloudscape.design/gen-ai/patterns/generative-ai-chat/):
 
-### Why Cloudscape?
+| Element | Cloudscape component | Where |
+|---------|----------------------|-------|
+| Messages | `ChatBubble` (`@cloudscape-design/chat-components`) | `TurnBubble` in `App.tsx` |
+| Author identity | `Avatar` (user initials, `gen-ai` assistant icon, `loading` state) | `TurnBubble` and the "Generating a response" bubble |
+| Copy action | `ButtonGroup` with `icon-copy-to-clipboard` | `actions` of assistant bubbles |
+| Suggested prompts | `SupportPromptGroup` | `SUPPORT_PROMPTS` in `App.tsx` |
+| Status | `LiveRegion` + `LoadingBar variant="gen-ai"` | Microphone bar in the container footer |
+| Layout | `TopNavigation`, `AppLayout`, `ContentLayout`, `Container` | `App.tsx` |
+| Light and dark mode | `applyMode` (`@cloudscape-design/global-styles`) | Top navigation toggle |
 
-- **AWS Native**: Built by AWS for AWS applications
-- **Accessibility**: WCAG 2.1 AA compliant out of the box
-- **Responsive**: Works seamlessly across devices
-- **Rich Components**: 50+ pre-built components for common patterns
-- **GenAI Patterns**: Specialized components for AI chat interfaces
-
----
-
-## Quick Customization Examples
-
-### 1. Change Support Prompts
-
-Edit `frontend/src/App.tsx` and modify the `getSupportPrompts()` function:
-
-```typescript
-const getSupportPrompts = () => {
-  if (messages.length === 0) {
-    return [
-      { id: 'custom1', text: 'Your custom prompt here' },
-      { id: 'custom2', text: 'Another custom prompt' },
-      { id: 'custom3', text: 'Third custom prompt' },
-      // Add more prompts...
-    ];
-  }
-  
-  // Add contextual prompts based on conversation
-  return [
-    { id: 'followup1', text: 'Tell me more about that' },
-    { id: 'followup2', text: 'Can you explain differently?' },
-  ];
-};
-```
-
-### 2. Change Prompt Alignment
-
-Switch between horizontal and vertical layout:
-
-```typescript
-<SupportPromptGroup
-  alignment="horizontal"  // or "vertical"
-  items={getSupportPrompts()}
-  onPromptClick={handlePromptClick}
-/>
-```
-
-### 3. Customize Markdown Styling
-
-Edit `frontend/src/markdown.css` to change how agent responses look:
-
-```css
-/* Change code block background */
-.markdown-content pre {
-  background-color: #f0f0f0;
-  border-radius: 8px;
-  padding: 16px;
-}
-
-/* Customize table styling */
-.markdown-content table th {
-  background-color: #e0e0e0;
-  font-weight: bold;
-}
-
-/* Change link colors */
-.markdown-content a {
-  color: #0073bb;
-  text-decoration: underline;
-}
-
-/* Customize list styling */
-.markdown-content ul {
-  list-style-type: square;
-}
-```
-
-### 4. Add More Feedback Options
-
-In `frontend/src/App.tsx`, find the ButtonGroup items array and add new buttons:
-
-```typescript
-{
-  type: 'icon-button',
-  id: 'share',
-  iconName: 'share',
-  text: 'Share',
-}
-```
-
-Then handle the click event:
-
-```typescript
-const handleFeedback = (detail: { id: string }) => {
-  if (detail.id === 'share') {
-    // Implement share functionality
-    navigator.clipboard.writeText(message.content);
-    console.log('Message shared!');
-  }
-  // ... other feedback handlers
-};
-```
-
-### 5. Change App Theme Colors
-
-Cloudscape uses design tokens for theming. Create `frontend/src/theme.css`:
-
-```css
-:root {
-  /* Primary colors */
-  --awsui-color-text-heading-default: #232f3e;
-  --awsui-color-background-container-content: #ffffff;
-  
-  /* Accent colors */
-  --awsui-color-text-accent: #0073bb;
-  --awsui-color-background-button-primary-default: #ec7211;
-  
-  /* Status colors */
-  --awsui-color-text-status-success: #037f0c;
-  --awsui-color-text-status-error: #d13212;
-  
-  /* Spacing */
-  --awsui-space-scaled-m: 16px;
-  --awsui-space-scaled-l: 24px;
-}
-```
-
-Then import it in `frontend/src/main.tsx`:
-
-```typescript
-import './theme.css';
-```
-
-### 6. Customize Chat Bubble Appearance
-
-Edit the ChatBubble component usage in `frontend/src/App.tsx`:
-
-```typescript
-<ChatBubble
-  type={message.role === 'user' ? 'outgoing' : 'incoming'}
-  avatar={
-    message.role === 'user' ? (
-      <Avatar
-        ariaLabel="User"
-        iconName="user-profile"
-        color="gen-ai"  // Change color: gen-ai, blue, red, green, etc.
-      />
-    ) : (
-      <Avatar
-        ariaLabel="Agent"
-        iconName="gen-ai"
-        color="blue"  // Customize agent avatar color
-      />
-    )
-  }
->
-  {/* Message content */}
-</ChatBubble>
-```
-
-### 7. Add Custom Header
-
-Replace the default header in `frontend/src/App.tsx`:
-
-```typescript
-<TopNavigation
-  identity={{
-    href: '#',
-    title: 'Your Company Name',  // Customize title
-    logo: {
-      src: '/your-logo.png',  // Add your logo
-      alt: 'Your Company Logo',
-    },
-  }}
-  utilities={[
-    {
-      type: 'button',
-      text: user?.email || 'Sign In',
-      onClick: () => setShowAuthModal(true),
-    },
-  ]}
-/>
-```
-
-### 8. Customize Loading States
-
-Change the loading indicator in `frontend/src/App.tsx`:
-
-```typescript
-{isAgentSpeaking && (
-  <Box textAlign="center" padding="s">
-    <Spinner size="large" />  {/* Change size: small, normal, large */}
-    <Box variant="p" color="text-status-info">
-      Agent is thinking...  {/* Customize message */}
-    </Box>
-  </Box>
-)}
-```
-
-### 9. Add Status Indicators
-
-Show connection status with custom styling:
-
-```typescript
-<StatusIndicator type={
-  connectionStatus === 'connected' ? 'success' :
-  connectionStatus === 'connecting' ? 'in-progress' :
-  'error'
-}>
-  {connectionStatus === 'connected' ? 'Connected' :
-   connectionStatus === 'connecting' ? 'Connecting...' :
-   'Disconnected'}
-</StatusIndicator>
-```
-
-### 10. Customize Voice Controls
-
-Modify the voice control buttons:
-
-```typescript
-<Button
-  variant="primary"
-  iconName={isRecording ? 'microphone-off' : 'microphone'}
-  onClick={toggleRecording}
-  disabled={connectionStatus !== 'connected'}
->
-  {isRecording ? 'Stop Speaking' : 'Start Speaking'}
-</Button>
-```
+Audio and conversation state live in `frontend/src/hooks/useVoiceAgent.ts`. The UI only reads its state (`turns`, `isGenerating`, `isSpeaking`, `activity`) and calls `start`, `stop`, and `sendText`.
 
 ---
 
-## Cloudscape Resources
+## UI Customization
 
-### Official Documentation
+### Change the suggested prompts
 
-- [Component Library](https://cloudscape.design/components/) - Browse all 50+ components
-- [GenAI Chat Patterns](https://cloudscape.design/patterns/genai/generative-AI-chat/) - Best practices for AI chat interfaces
-- [Design Tokens](https://cloudscape.design/foundation/visual-foundation/design-tokens/) - Complete list of customizable tokens
-- [GitHub Repository](https://github.com/cloudscape-design/components) - Source code and examples
+Edit `SUPPORT_PROMPTS` in `frontend/src/App.tsx`. Choosing a prompt sends it as text into the live voice session, and the assistant answers out loud:
 
-### Useful Components for Voice Agents
+```tsx
+const SUPPORT_PROMPTS = [
+  { id: 'calc', text: "What's 25 times 4?" },
+  { id: 'weather', text: "What's the weather in Paris?" },
+  { id: 'time', text: 'What time is it in Tokyo?' },
+];
+```
 
-- **ChatBubble**: Display user and agent messages
-- **Avatar**: User and agent profile pictures
-- **SupportPromptGroup**: Suggested prompts/questions
-- **StatusIndicator**: Show connection status
-- **Button**: Voice controls, actions
-- **Spinner**: Loading states
-- **Alert**: Error messages, notifications
-- **TopNavigation**: App header with branding
-- **Box**: Layout and spacing
-- **Grid**: Responsive layouts
+Keep prompts short and phrased the way a user would say them.
+
+### Style with design tokens
+
+Use [design tokens](https://cloudscape.design/foundation/visual-foundation/design-tokens/) instead of hex colors, so custom elements follow light and dark mode:
+
+```tsx
+import * as tokens from '@cloudscape-design/design-tokens';
+
+<div style={{ borderTop: `1px solid ${tokens.colorBorderDividerDefault}`, padding: tokens.spaceScaledS }} />
+```
+
+The microphone bar in `App.tsx` is an example of a custom element styled only with tokens.
+
+### Change the visual mode default
+
+`preferredMode()` in `App.tsx` uses the saved choice, then the operating system's `prefers-color-scheme`. Return `Mode.Light` or `Mode.Dark` to force one.
+
+### Add actions to assistant messages
+
+Assistant bubbles have a `ButtonGroup` in their `actions` slot. To add thumbs up and down feedback, add `icon-toggle-button` items and handle `onItemClick`. Follow the [feedback guidelines](https://cloudscape.design/gen-ai/patterns/generative-ai-chat/) and send the feedback somewhere you can read it.
+
+### Writing guidelines
+
+Cloudscape UI text uses sentence case, no ellipsis or exclamation points, and device-independent verbs ("choose", not "click"). Loading text follows the "Generating a response" format.
 
 ---
 
-## Key UI Features in This Demo
+## Agent Customization
 
-### Chat Components
+All agent settings are environment variables read by `agent/strands_agent.py`. For the cloud deployment, set them in `environmentVariables` in `cdk/lib/runtime-stack.ts`.
 
-- **ChatBubble**: Displays messages with markdown support
-- **Avatar**: Shows user/agent icons with customizable colors
-- **SupportPromptGroup**: Suggested prompts that change based on context
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `MODEL_ID` | `amazon.nova-2-5-sonic` | Use `amazon.nova-2-sonic-v1:0` for Nova 2 Sonic |
+| `BEDROCK_REGION` | `us-east-1` | Must offer the model |
+| `VOICE` | `tiffany` | See [Nova Sonic voices and languages](https://docs.aws.amazon.com/nova/latest/nova2-userguide/sonic-language-support.html) |
+| `INPUT_SAMPLE_RATE` | `16000` | Must match `INPUT_SAMPLE_RATE` in `useVoiceAgent.ts` |
+| `OUTPUT_SAMPLE_RATE` | `24000` | 8000, 16000 or 24000; the browser adapts to the rate it receives |
+| `LOG_LEVEL` | `INFO` | Python logging level |
 
-### Markdown Rendering
+### Change the system prompt
 
-- Full markdown support with `react-markdown`
-- Code syntax highlighting
-- Tables, lists, links
-- Custom styling via `markdown.css`
+Edit `SYSTEM_PROMPT` in `agent/strands_agent.py`. Keep answers short for speech, and keep the instruction not to guess tool values: Nova 2.5 Sonic calls tools asynchronously and can keep talking while a tool runs.
 
-### Feedback Buttons
+### Add a tool
 
-- Thumbs up/down for message rating
-- Copy button to copy message content
-- Extensible for additional actions (share, bookmark, etc.)
+```python
+@tool
+async def get_order_status(order_id: str) -> str:
+    """Look up the status of an order.
 
-### Authentication UI
+    Args:
+        order_id: The order number the user gives.
+    """
+    ...
+    return f"Order {order_id} has shipped."
 
-- Sign in/sign up modal with Cognito
-- Email verification flow
-- Password strength requirements
-- Error handling and validation
-
-### Responsive Layout
-
-- 3-column grid that adapts to screen size
-- Mobile-friendly design
-- Proper spacing and alignment
-- Accessible keyboard navigation
-
-### Design Tokens
-
-- Consistent styling using Cloudscape tokens
-- Easy theme customization
-- Dark mode support (via Cloudscape)
-- Responsive spacing and sizing
-
----
-
-## Advanced Customization
-
-### Adding New Pages
-
-To add additional pages (settings, history, etc.):
-
-1. Create new component in `frontend/src/components/`
-2. Add routing with React Router
-3. Update TopNavigation with new menu items
-
-### Custom Audio Visualization
-
-Replace the simple loading bar with a custom audio visualizer:
-
-```typescript
-// Create frontend/src/components/AudioVisualizer.tsx
-import { useEffect, useRef } from 'react';
-
-export function AudioVisualizer({ audioContext, stream }) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  
-  useEffect(() => {
-    if (!audioContext || !stream) return;
-    
-    const analyser = audioContext.createAnalyser();
-    const source = audioContext.createMediaStreamSource(stream);
-    source.connect(analyser);
-    
-    // Implement visualization logic
-    // Draw waveform or frequency bars on canvas
-  }, [audioContext, stream]);
-  
-  return <canvas ref={canvasRef} width={300} height={100} />;
-}
+TOOLS = [calculate_expression, get_weather, get_current_time, end_conversation, get_order_status]
 ```
 
-### Internationalization (i18n)
-
-Add multi-language support:
-
-1. Install i18n library: `npm install react-i18next i18next`
-2. Create translation files in `frontend/src/locales/`
-3. Wrap app with i18n provider
-4. Use translation keys in components
-
-### Persistent Settings
-
-Store user preferences in localStorage:
-
-```typescript
-// Save settings
-localStorage.setItem('voiceSettings', JSON.stringify({
-  autoStart: true,
-  volume: 0.8,
-  theme: 'light',
-}));
-
-// Load settings
-const settings = JSON.parse(localStorage.getItem('voiceSettings') || '{}');
-```
+Use `async def` for network calls so the conversation stays responsive. The docstring is the tool description the model sees. Add any new package to `agent/requirements.in`, then run `uv pip compile requirements.in --universal --python-version 3.13 -o requirements.txt` in `agent/`.
 
 ---
 
 ## Testing Your Changes
 
-### Local Development
-
-After making UI changes, test locally:
+### Local development
 
 ```powershell
-# Start local development server
-.\dev-local.ps1
-
-# Frontend will hot-reload on changes
-# Open http://localhost:5173
+.\dev-local.ps1   # or ./dev-local.sh
 ```
 
-### Build and Deploy
+The frontend hot-reloads at `https://localhost:5173`. Restart the script after changing agent code. `https://localhost:5173/debug.html` shows every WebSocket event.
 
-When ready to deploy your changes:
+To test the agent without a microphone:
+
+```bash
+cd agent
+uv run --no-project --with websockets python tests/smoke_test.py "What's 25 times 4?"
+```
+
+Check types before deploying:
+
+```bash
+cd frontend && npm run typecheck
+```
+
+### Build and deploy
+
+`deploy-all.ps1` / `deploy-all.sh` rebuild and deploy everything. To redeploy only the frontend:
 
 ```powershell
-# Get stack outputs
-$agentRuntimeArn = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='AgentRuntimeArn'].OutputValue" --output text --no-cli-pager
-$region = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiRuntime --query "Stacks[0].Outputs[?OutputKey=='Region'].OutputValue" --output text --no-cli-pager
-$userPoolId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolId'].OutputValue" --output text --no-cli-pager
-$userPoolClientId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='UserPoolClientId'].OutputValue" --output text --no-cli-pager
-$identityPoolId = aws cloudformation describe-stacks --stack-name AgentCoreNovaSonicBidiAuth --query "Stacks[0].Outputs[?OutputKey=='IdentityPoolId'].OutputValue" --output text --no-cli-pager
-
-# Build and deploy
-.\scripts\build-frontend.ps1 -UserPoolId $userPoolId -UserPoolClientId $userPoolClientId -IdentityPoolId $identityPoolId -AgentRuntimeArn $agentRuntimeArn -Region $region
+$r = aws configure get region
+function Out($stack, $key) { aws cloudformation describe-stacks --stack-name "$stack-$r" --query "Stacks[0].Outputs[?OutputKey=='$key'].OutputValue" --output text --no-cli-pager }
+.\scripts\build-frontend.ps1 `
+  -UserPoolId (Out AgentCoreNovaSonicBidiAuth UserPoolId) `
+  -UserPoolClientId (Out AgentCoreNovaSonicBidiAuth UserPoolClientId) `
+  -IdentityPoolId (Out AgentCoreNovaSonicBidiAuth IdentityPoolId) `
+  -AgentRuntimeArn (Out AgentCoreNovaSonicBidiRuntime AgentRuntimeArn) `
+  -Region $r
 cd cdk
-npx cdk deploy AgentCoreNovaSonicBidiFrontend --no-cli-pager
+npx cdk deploy "AgentCoreNovaSonicBidiFrontend-$r"
 ```
 
 ---
 
-## Common Customization Patterns
+## Resources
 
-### Branding
-
-1. Replace logo in TopNavigation
-2. Update color scheme with design tokens
-3. Customize fonts (add to `index.css`)
-4. Update favicon and app title
-
-### User Experience
-
-1. Add keyboard shortcuts
-2. Implement voice commands
-3. Add conversation history
-4. Enable conversation export
-
-### Functionality
-
-1. Add file upload for documents
-2. Implement conversation search
-3. Add user preferences panel
-4. Enable conversation sharing
-
----
-
-## Need Help?
-
-- Check [Cloudscape documentation](https://cloudscape.design/)
-- Review [example implementations](https://github.com/cloudscape-design/components/tree/main/pages)
-- Ask questions in [Cloudscape GitHub discussions](https://github.com/cloudscape-design/components/discussions)
+- [Cloudscape components](https://cloudscape.design/components/)
+- [Cloudscape generative AI patterns](https://cloudscape.design/gen-ai/patterns/)
+- [Cloudscape documentation for AI tools (llms.txt)](https://cloudscape.design/llms.txt)
+- [Strands Bidi tools](https://strandsagents.com/docs/user-guide/sdk/bidi/tools/)

@@ -1,6 +1,6 @@
 # Amazon Nova Sonic over WebSocket with Amazon Bedrock AgentCore
 
-A real-time voice conversational AI web interface built with **React**, powered by **Amazon Nova Sonic**, and deployed on **AWS Bedrock AgentCore** using **Strands BidiAgent**. Complete infrastructure scaffolding with authentication, WebSocket streaming, and web interface - deployment automated in one command.
+A real-time voice conversational AI web interface built with **React** and **Cloudscape**, powered by **Amazon Nova 2.5 Sonic**, and deployed on **Amazon Bedrock AgentCore** using the **Strands BidiAgent**. Complete infrastructure scaffolding with authentication, WebSocket streaming, and web interface - deployment automated in one command.
 
 **🎯 Purpose**: This is a complete, ready to use sample that demonstrates how to build bidirectional voice agents with AWS Bedrock AgentCore. Use it to:
 - **Learn**: Explore the debug console to understand WebSocket events, audio processing, and token usage
@@ -32,24 +32,23 @@ A real-time voice conversational AI web interface built with **React**, powered 
 
 ## Features
 
-- 🎤 **Voice-Only Experience**: Real-time bidirectional voice conversations with Nova Sonic
-- 🔊 **Continuous Conversation**: Natural voice interaction with automatic turn-taking
-- 📝 **Real-Time Transcripts**: Live transcription of both user and assistant speech
-- 💬 **Conversation History**: Full chat history with chat-bubble responses
-- 🎙️ **Audio Visualization**: Loading bar during agent responses
-- 🔄 **Barge-In Support**: Interrupt the assistant while it's speaking
-- 🌐 **Modern Web Interface**: Built with AWS Cloudscape Design System
-- ☁️ **AWS Deployment**: Deployed on AWS Bedrock AgentCore with WebSocket support
-- 🛠️ **Tool Use**: Calculator and weather tools with asynchronous execution
+- 🎤 **Real-Time Voice**: Bidirectional speech-to-speech conversations with Amazon Nova 2.5 Sonic (`amazon.nova-2-5-sonic`)
+- 🔊 **Continuous Conversation**: Natural turn-taking; Strands restarts the model connection before Nova Sonic's 8-minute limit so conversations can run longer
+- 🔄 **Instant Barge-In**: Talk over the assistant and its speech stops immediately (AudioWorklet ring buffer)
+- 📝 **Real-Time Transcripts**: Live transcription of user and assistant speech in Cloudscape chat bubbles
+- 💡 **Suggested Prompts**: Cloudscape support prompts send text into the same voice session
+- 🛠️ **Tool Use**: Calculator, live weather (Open-Meteo, no API key), current time, and ending the conversation by voice, all asynchronous
+- 🌗 **Light and Dark Mode**: Cloudscape visual modes with design tokens
+- 🦊 **Cross-Browser Audio**: Microphone captured at the device rate and resampled to 16 kHz in a worklet, which avoids Firefox's sample-rate mismatch error
+- ☁️ **AWS Deployment**: Deployed on Amazon Bedrock AgentCore with WebSocket support and SigV4 auth via Cognito
 
 ## Architecture
 
 ![Architecture Diagram](img/architecture_diagram.svg)
 
-This demo uses four CloudFormation stacks for separation of concerns:
-- **Infrastructure**: ECR, S3, CodeBuild (rarely changes)
+This demo uses three CloudFormation stacks for separation of concerns:
 - **Authentication**: Cognito User Pool and Identity Pool (rarely changes)
-- **Runtime**: AgentCore with WebSocket support (updates with agent code)
+- **Runtime**: AgentCore Runtime with WebSocket support, deployed as a Python code zip (updates with agent code)
 - **Frontend**: CloudFront + S3 (updates with UI changes)
 
 For detailed architecture information, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
@@ -67,9 +66,10 @@ Deploy the full application to AWS with authentication, infrastructure, and prod
 #### Prerequisites on your laptop
 - **AWS CLI v2.31.13 or later** installed and configured ([Installation Guide](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html))
   - Check your version: `aws --version`
-  - AgentCore support was added in AWS CLI v2.31.13 (January 2025)
 - **Node.js 22+** installed (for CDK deployment)
-- **AWS credentials** configured with permissions for CloudFormation, Lambda, S3, API Gateway, Cognito, and IAM via:
+- **Amazon Nova 2.5 Sonic** available in your account in `BEDROCK_REGION` (default `us-east-1`)
+- **[uv](https://docs.astral.sh/uv/)** (packages the agent as an arm64 Linux zip; no Docker needed)
+- **AWS credentials** configured with permissions for CloudFormation, Lambda, S3, AgentCore, Cognito, CloudFront, and IAM via:
   - `aws configure` (access key/secret key)
   - AWS SSO: `aws sso login --profile <profile-name>`
   - Environment variables: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`
@@ -80,7 +80,7 @@ Deploy the full application to AWS with authentication, infrastructure, and prod
 
 Before deploying, verify AgentCore availability in your target region by checking the [AWS AgentCore Regions Documentation](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/agentcore-regions.html).
 
-> **Region note**: `AWS_REGION` is automatically detected from your AWS CLI profile (`aws configure get region`) and controls where all infrastructure deploys. `BEDROCK_REGION` controls where Nova Sonic model calls are made — defaults to `us-east-1`. Nova Sonic is only available in select regions; check [model availability](https://docs.aws.amazon.com/bedrock/latest/userguide/models-regions.html) and update `BEDROCK_REGION` in `cdk/lib/runtime-stack.ts` if needed.
+> **Region note**: `AWS_REGION` is automatically detected from your AWS CLI profile (`aws configure get region`) and controls where all infrastructure deploys. `BEDROCK_REGION` controls where Nova Sonic model calls are made — defaults to `us-east-1`. Nova 2.5 Sonic is available in select regions (including us-east-1, us-west-2, eu-north-1 and ap-northeast-1); check [model availability](https://docs.aws.amazon.com/bedrock/latest/userguide/models-regions.html) and update `BEDROCK_REGION` in `cdk/lib/runtime-stack.ts` if needed.
 
 #### One-Command Deploy
 
@@ -95,7 +95,7 @@ chmod +x deploy-all.sh scripts/build-frontend.sh
 ./deploy-all.sh
 ```
 
-**Time:** ~10 minutes (includes container build for WebSocket support)
+**Time:** about 5 minutes. The agent uses AgentCore **direct code deployment**: it runs from a zip on the managed Python 3.13 runtime, so there is no container build. See [How the Agent Is Packaged](docs/DEPLOYMENT.md#how-the-agent-is-packaged).
 
 **Done!** Your voice agent is live at the CloudFront URL shown in the output.
 
@@ -117,8 +117,10 @@ Run the application locally for rapid development without deploying any AWS infr
 #### Local Development Mode
 
 **Prerequisites on your laptop:**
-- **Python 3.8+** with pip (to run the agent locally)
-- **Node.js 18+** with npm (to run the frontend dev server)
+- **[uv](https://docs.astral.sh/uv/)** (installs Python 3.13 and the pinned agent dependencies; no system Python needed)
+  - Windows: `winget install astral-sh.uv`
+  - macOS/Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
+- **Node.js 22+** with npm (to run the frontend dev server)
 - **mkcert** for local HTTPS certificates (required for WSS WebSocket support)
   - Windows: `winget install FiloSottile.mkcert` then `mkcert -install`
   - macOS: `brew install mkcert && mkcert -install`
@@ -128,7 +130,7 @@ Run the application locally for rapid development without deploying any AWS infr
   - `aws configure` or AWS SSO login
   - Credentials only used to call Bedrock models, not to deploy resources
 
-**Note:** Local development has simpler requirements than cloud deployment - no AWS CLI v2.31.13+ or Node.js 22+ needed since you're not deploying infrastructure.
+**Note:** Local development doesn't deploy anything; your credentials are only used to call Nova 2.5 Sonic on Bedrock.
 
 **Start Local Development:**
 
@@ -144,7 +146,7 @@ chmod +x dev-local.sh
 ```
 
 This will:
-1. Create a Python virtual environment and install agent dependencies
+1. Create a Python 3.13 virtual environment with uv and sync the pinned agent dependencies
 2. Install frontend dependencies
 3. Start the voice agent locally on `http://localhost:8080`
 4. Start the frontend dev server on `https://localhost:5173` (HTTPS via mkcert)
@@ -160,11 +162,19 @@ This will:
 - ✅ Rapid iteration without AWS deployment
 
 **How Local Development Works:**
-- `python strands_agent.py` starts FastAPI server with WebSocket endpoint
-- Agent creates WebSocket server on `localhost:8080/ws`
-- Frontend connects to local agent via WebSocket
-- Agent executes bidirectional voice streaming with Nova Sonic
+- `venv/bin/python strands_agent.py` starts the FastAPI server with a WebSocket endpoint on `localhost:8080/ws`
+- The Vite dev server proxies `/api/ws` to the agent, so the browser uses the same origin
+- The agent streams audio both ways with Nova 2.5 Sonic
 - No Docker, no containers needed - just Python + web server
+
+**Smoke test without a microphone** (agent running):
+
+```bash
+cd agent
+uv run --no-project --with websockets python tests/smoke_test.py "What's the weather in Paris?"
+```
+
+It sends one text turn and prints the tools called, the transcript, and the seconds of audio received.
 
 **Development Workflow:**
 
@@ -172,7 +182,7 @@ If you make any frontend changes (located under `frontend/`), hot reload will tr
 
 If you want to make any modification to your agent code (`agent/` files), a script restart is required. Press Ctrl+C to stop the script, then re-run it to see your agent changes.
 
-**Note:** Agent restart takes ~10 seconds vs ~10 minutes for production deployment.
+**Note:** A local agent restart takes a few seconds; redeploying the agent to AWS takes under a minute.
 
 **No Deployed Infrastructure Required:**
 - Local testing works without any deployed AWS stacks
@@ -189,8 +199,9 @@ For detailed architecture information, stack design, and project structure, see 
 2. Sign in or create an account (email verification required)
 3. Click "Start Chatting" to begin voice conversation
 4. Speak naturally - the agent listens and responds automatically
-5. Try asking for calculations or weather information
-6. Click "Stop Conversation" when done
+5. Ask for a calculation, the weather in a city, or the time somewhere, or choose a suggested prompt
+6. Talk over the assistant to interrupt it, or say "goodbye" to end the conversation
+7. Choose the stop button when done
 
 For local testing options, see the [Local Development & Testing](#local-development--testing) section above.
 
@@ -219,10 +230,9 @@ For step-by-step deployment instructions, updating agent code, or troubleshootin
 
 ```bash
 cd cdk
-npx cdk destroy AgentCoreNovaSonicBidiFrontend --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiRuntime --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiAuth --no-cli-pager
-npx cdk destroy AgentCoreNovaSonicBidiInfra --no-cli-pager
+npx cdk destroy AgentCoreNovaSonicBidiFrontend-<region>
+npx cdk destroy AgentCoreNovaSonicBidiRuntime-<region>
+npx cdk destroy AgentCoreNovaSonicBidiAuth-<region>
 ```
 
 **Note:** Cognito User Pool will be deleted along with all user accounts.
@@ -255,7 +265,7 @@ For detailed troubleshooting guidance, see **[docs/TROUBLESHOOTING.md](docs/TROU
 - **Email verification** - Users will be asked to verify email before access (use real email)
 - **Password policy** - Enforced minimum complexity requirements
 - **AWS Credentials** - Temporary credentials vended via Cognito Identity Pool
-- **Least Privilege IAM** - Authenticated role has minimal Bedrock AgentCore permissions
+- **Least Privilege IAM** - Signed-in users can only invoke this sample's runtime; the agent can only invoke Nova Sonic models
 - Frontend served via HTTPS (CloudFront)
 - AWS credentials automatically refreshed by SDK
 - AgentCore Runtime runs in isolated microVMs
@@ -272,7 +282,7 @@ Approximate monthly costs for US East (N. Virginia) region:
 
 **Agent Runtime & Compute:**
 - **AgentCore Runtime**: Consumption-based pricing - $0.0895 per vCPU-hour + $0.00945 per GB-hour (only charged for active processing time, I/O wait is free)
-- **Bedrock Model (Nova 2 Sonic)**: Voice model pricing - check [AWS Bedrock Pricing](https://aws.amazon.com/bedrock/pricing/) for current rates
+- **Bedrock Model (Nova 2.5 Sonic)**: Same price as Nova 2 Sonic. Voice model pricing - check [AWS Bedrock Pricing](https://aws.amazon.com/bedrock/pricing/) for current rates
 
 **Frontend & Content Delivery:**
 - **CloudFront**: Always free tier includes 1 TB data transfer out/month + 10M HTTP/HTTPS requests/month. After free tier: $0.085 per GB (next 9 TB) + $0.01 per 10,000 HTTPS requests
@@ -302,23 +312,25 @@ Approximate monthly costs for US East (N. Virginia) region:
 The frontend uses [AWS Cloudscape Design System](https://cloudscape.design/) for a modern, accessible interface. For detailed customization examples and guides, see **[docs/CUSTOMIZATION.md](docs/CUSTOMIZATION.md)**.
 
 Quick examples:
-- Change support prompts in `frontend/src/App.tsx`
-- Customize colors with design tokens in `frontend/src/theme.css`
-- Modify markdown styling in `frontend/src/markdown.css`
-- Add feedback buttons and custom actions
+- Change the suggested prompts (`SUPPORT_PROMPTS`) in `frontend/src/App.tsx`
+- Use Cloudscape design tokens (`@cloudscape-design/design-tokens`) for custom styling so light and dark mode keep working
+- Change the voice (`VOICE`) or the system prompt in `agent/strands_agent.py` and `cdk/lib/runtime-stack.ts`
+- Add feedback buttons next to the copy action on assistant bubbles
 
 ## Next Steps
 
 - **Add Tools**: Create custom `@tool` functions in the agent. 
-- **Customize the weather tool** to make it fetch real weather forecast data from a weather API
+- **Observability**: Strands Bidi emits OpenTelemetry spans for sessions, responses, and tool calls
 - **Add Memory**: Integrate AgentCore Memory for persistent context
 - **Custom Domain**: Add Route53 and ACM certificate to frontend stack
 - **Social Login**: Add Google/Facebook OAuth to Cognito
 
 ## Resources
 
-- [Strands Bidirectional Streaming Documentation](https://strandsagents.com/latest/documentation/docs/user-guide/concepts/bidirectional-streaming/agent/)
+- [Strands Bidirectional Streaming Documentation](https://strandsagents.com/docs/user-guide/sdk/bidi/)
 - [AgentCore WebSocket Runtime Guide](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-get-started-websocket.html)
+- [Amazon Nova 2.5 Sonic model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-2-5-sonic.html)
+- [Cloudscape Generative AI chat pattern](https://cloudscape.design/gen-ai/patterns/generative-ai-chat/)
 - [Amazon Nova Conversational Speech Documentation](https://docs.aws.amazon.com/nova/latest/nova2-userguide/using-conversational-speech.html)
 
 ## Contributing
@@ -335,7 +347,8 @@ For issues and questions:
 - Check the troubleshooting section
 - Review AWS Bedrock documentation
 - Open an issue in the repository
-## Security
+
+## Reporting Security Issues
 
 See [CONTRIBUTING](CONTRIBUTING.md#security-issue-notifications) for more information.
 
