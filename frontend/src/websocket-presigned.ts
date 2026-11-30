@@ -1,258 +1,144 @@
 /**
- * WebSocket connection to AgentCore using presigned URLs
- * Uses @aws-sdk/signature-v4 for SigV4 signing (matching voice-shop reference implementation)
+ * WebSocket connection to the voice agent.
+ *
+ * Cloud: connects to AgentCore Runtime with a SigV4-presigned URL, signed with temporary
+ * credentials from the Cognito Identity Pool.
+ * Local dev: connects through the Vite proxy to the agent on localhost.
+ *
+ * Wire protocol (JSON text frames), see agent/strands_agent.py:
+ *   client -> agent  { type: 'audio', audio: <base64 PCM16> } | { type: 'text', text }
+ *   agent -> client  Strands Bidi output events (bidi_*)
  */
 
-import { getAWSCredentials } from './aws-credentials';
 import { Sha256 } from '@aws-crypto/sha256-js';
-import { SignatureV4 } from '@aws-sdk/signature-v4';
 import { HttpRequest } from '@smithy/protocol-http';
+import { SignatureV4 } from '@smithy/signature-v4';
+import { getAWSCredentials } from './aws-credentials';
 
-// Set to true to enable verbose WebSocket debug logging in the browser console
-const DEBUG = (import.meta as any).env.VITE_WS_DEBUG === 'true';
-const log = (...args: any[]) => DEBUG && console.log(...args);
+const DEBUG = import.meta.env.VITE_WS_DEBUG === 'true';
+const log = (...args: unknown[]) => {
+  if (DEBUG) console.log(...args);
+};
 
-export interface WebSocketAgentConnection {
-  send: (message: any) => void;
+export type Role = 'user' | 'assistant';
+
+/** Agent events the frontend handles. Other bidi_* events are ignored. */
+export type AgentEvent =
+  | { type: 'bidi_connection_start'; connection_id: string; model: string }
+  | { type: 'bidi_connection_restart'; reason: 'timeout' | 'scheduled'; turn_interrupted: boolean }
+  | { type: 'bidi_connection_stop'; connection_id: string; reason: string }
+  | { type: 'bidi_response_start'; response_id: string }
+  | { type: 'bidi_response_stop'; response_id: string }
+  | { type: 'bidi_audio_delta'; audio: string; format: string; sample_rate: number; content_id: string }
+  | { type: 'bidi_transcript_start'; role: Role; content_id: string }
+  | { type: 'bidi_transcript_delta'; role: Role; content_id: string; delta: string }
+  | { type: 'bidi_transcript_block'; role: Role; content_id: string; transcript: string }
+  | { type: 'bidi_barge_in' }
+  | { type: 'bidi_tool_use_blocks'; tools: string[] }
+  | { type: 'bidi_usage'; input_tokens: number; output_tokens: number; total_tokens: number };
+
+export interface AgentConnection {
+  sendAudio: (pcm: ArrayBuffer) => void;
+  sendText: (text: string) => void;
   close: () => void;
-  isConnected: () => boolean;
-  sessionId: string; // Expose session ID for tracking
+  isOpen: () => boolean;
+  sessionId: string;
 }
 
 export interface ConnectOptions {
-  onAudioChunk: (audio: string, format: string, sampleRate: number) => void;
-  onTranscript: (text: string, isFinal: boolean, role: 'assistant' | 'user') => void;
-  onInterruption?: (reason: string) => void;
-  onError?: (error: string) => void;
-  onConnected?: () => void;
-  onDisconnected?: () => void;
-  sessionId?: string; // Optional: reuse existing session ID for continuity
+  onEvent: (event: AgentEvent) => void;
+  onClose: (event: CloseEvent) => void;
 }
 
-export interface BidiAudioInputEvent {
-  type: 'bidi_audio_input';
-  audio: string;
-  format: 'pcm';
-  sample_rate: number;
-  channels: number;
-}
+/** AgentCore requires session IDs of at least 33 characters; a UUID has 36. */
+const generateSessionId = (): string => crypto.randomUUID();
 
-/**
- * Generate a unique session ID for tracking and debugging
- * Must be at least 33 characters as per AWS requirements
- */
-function generateSessionId(): string {
-  // crypto.randomUUID() returns a standard UUID (36 characters with hyphens)
-  // Supported in all modern browsers (Chrome 92+, Firefox 95+, Safari 15.4+)
-  return crypto.randomUUID();
-}
-
-/**
- * Generate presigned WebSocket URL using AWS SDK SignatureV4
- */
-async function fetchPresignedUrl(sessionId: string): Promise<string> {
-  // Check if running in local dev mode
-  const isLocalDev = (import.meta as any).env.VITE_LOCAL_DEV === 'true';
-  const localUrl = (import.meta as any).env.VITE_AGENT_RUNTIME_URL;
-
-  if (isLocalDev && localUrl) {
-    // VITE_LOCAL_DEV=true means we're on localhost - no URL inspection needed.
-    // VITE_AGENT_RUNTIME_URL is expected to be a relative path (e.g. /api/ws)
-    // which Vite proxies to the local agent.
-    log('[Presigned URL] Local dev mode, session ID:', `****${sessionId.slice(-4)}`);
-    const wsUrl = `wss://${window.location.host}${localUrl}`;
-    log('[Presigned URL] WebSocket URL:', wsUrl);
-    return wsUrl;
+async function buildWebSocketUrl(sessionId: string): Promise<string> {
+  if (import.meta.env.VITE_LOCAL_DEV === 'true') {
+    // VITE_AGENT_RUNTIME_URL is a relative path (for example /api/ws) proxied by Vite.
+    const path = import.meta.env.VITE_AGENT_RUNTIME_URL || '/api/ws';
+    const scheme = window.location.protocol === 'https:' ? 'wss' : 'ws';
+    return `${scheme}://${window.location.host}${path}`;
   }
 
-  const agentRuntimeArn = (import.meta as any).env.VITE_AGENT_RUNTIME_ARN;
+  const agentRuntimeArn = import.meta.env.VITE_AGENT_RUNTIME_ARN;
+  if (!agentRuntimeArn) throw new Error('VITE_AGENT_RUNTIME_ARN is not configured');
+  const region = import.meta.env.VITE_REGION || 'us-east-1';
 
-  if (!agentRuntimeArn) {
-    throw new Error('VITE_AGENT_RUNTIME_ARN not configured');
-  }
-
-  const region = (import.meta as any).env.VITE_REGION || 'us-east-1';
-
-  // Get AWS credentials from Cognito
-  log('[Presigned URL] Getting AWS credentials...');
   const credentials = await getAWSCredentials();
-
-  log('[Presigned URL] Access Key:', `****${credentials.accessKeyId.slice(-4)}`);
-  log('[Presigned URL] Has Session Token:', !!credentials.sessionToken);
-  log('[Presigned URL] Session ID:', `****${sessionId.slice(-4)}`);
-
-  // Build the base URL with properly encoded ARN
-  // ARNs contain colons and slashes that should be URL-encoded in the path
-  const encodedArn = encodeURIComponent(agentRuntimeArn);
-  const baseUrl = `https://bedrock-agentcore.${region}.amazonaws.com/runtimes/${encodedArn}/ws`;
-  const url = new URL(baseUrl);
-  
-  // Qualifier specifies the runtime endpoint (DEFAULT, staging, prod, etc.)
-  url.searchParams.set('qualifier', 'DEFAULT');
-  
-  // Add session ID to query parameters for tracking in CloudWatch logs
-  url.searchParams.set('X-Amzn-Bedrock-AgentCore-Runtime-Session-Id', sessionId);
-
-  log('[Presigned URL] Base URL:', baseUrl);
-
-  // Create HTTP request for signing
+  const hostname = `bedrock-agentcore.${region}.amazonaws.com`;
   const request = new HttpRequest({
     method: 'GET',
     protocol: 'https:',
-    hostname: url.hostname,
-    path: url.pathname,
-    query: Object.fromEntries(url.searchParams),
-    headers: {
-      host: url.hostname,
+    hostname,
+    path: `/runtimes/${encodeURIComponent(agentRuntimeArn)}/ws`,
+    query: {
+      qualifier: 'DEFAULT',
+      'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': sessionId,
     },
+    headers: { host: hostname },
   });
 
-  // Sign the request with SigV4
-  const signer = new SignatureV4({
-    service: 'bedrock-agentcore',
-    region,
-    credentials: {
-      accessKeyId: credentials.accessKeyId,
-      secretAccessKey: credentials.secretAccessKey,
-      sessionToken: credentials.sessionToken,
-    },
-    sha256: Sha256,
-  });
+  const signer = new SignatureV4({ service: 'bedrock-agentcore', region, credentials, sha256: Sha256 });
+  const signed = await signer.presign(request, { expiresIn: 300 });
 
-  const signedRequest = await signer.presign(request, {
-    expiresIn: 3600,
-  });
-
-  // Convert signed request to WebSocket URL (wss://)
-  const hostname = signedRequest.hostname;
-  const path = signedRequest.path || '/';
-  const query = signedRequest.query || {};
-
-  const queryString = Object.entries(query)
+  const query = Object.entries(signed.query ?? {})
     .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
     .join('&');
-
-  const wsUrl = `wss://${hostname}${path}${queryString ? '?' + queryString : ''}`;
-
-  log('[Presigned URL] Generated successfully');
-  log('[Presigned URL] URL length:', wsUrl.length);
-
-  return wsUrl;
+  return `wss://${signed.hostname}${signed.path}?${query}`;
 }
 
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunk = 0x8000; // stay well below the argument limit of String.fromCharCode
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
 
-/**
- * Connect to AgentCore using presigned URL
- */
-export async function connectToAgent(options: ConnectOptions): Promise<WebSocketAgentConnection> {
-  const { onAudioChunk, onTranscript, onInterruption, onError, onConnected, onDisconnected, sessionId: providedSessionId } = options;
+export function base64ToInt16(base64: string): Int16Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Int16Array(bytes.buffer);
+}
 
-  // Use provided session ID or generate a new one
-  // Reusing session ID maintains context across reconnections
-  const sessionId = providedSessionId || generateSessionId();
-  log('[WebSocket] Session ID:', `****${sessionId.slice(-4)}`);
-  log(providedSessionId ? '[WebSocket] Reusing existing session for continuity' : '[WebSocket] Generated new session ID');
+export async function connectToAgent({ onEvent, onClose }: ConnectOptions): Promise<AgentConnection> {
+  const sessionId = generateSessionId();
+  log('[ws] session', `****${sessionId.slice(-4)}`);
+  const ws = new WebSocket(await buildWebSocketUrl(sessionId));
 
-  log('[WebSocket] Fetching presigned URL...');
-  const presignedUrl = await fetchPresignedUrl(sessionId);
-  log('[WebSocket] Got presigned URL, connecting...');
+  const send = (message: object) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+  };
 
-  const ws = new WebSocket(presignedUrl);
+  ws.onmessage = (message) => {
+    try {
+      const event = JSON.parse(message.data) as AgentEvent;
+      if (event.type !== 'bidi_audio_delta') log('[ws] <-', event.type, event);
+      onEvent(event);
+    } catch (error) {
+      console.error('[ws] could not parse agent message', error);
+    }
+  };
 
-  return new Promise((resolve, reject) => {
-    ws.onopen = () => {
-      log('[WebSocket] Connected successfully');
-      log('[WebSocket] Session ID:', `****${sessionId.slice(-4)}`);
-      if (onConnected) onConnected();
-
-      resolve({
-        send: (message: any) => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify(message));
-          }
-        },
-        close: () => {
-          ws.close();
-        },
-        isConnected: () => ws.readyState === WebSocket.OPEN,
-        sessionId, // Return session ID for reuse
-      });
-    };
-
-    ws.onerror = (event) => {
-      console.error('[WebSocket] Error:', event);
-      console.error('[WebSocket] ReadyState:', ws.readyState);
-      console.error('[WebSocket] Session ID:', sessionId);
-      const error = 'WebSocket connection failed';
-      if (onError) onError(error);
-      reject(new Error(error));
-    };
-
-    ws.onclose = (event) => {
-      log('[WebSocket] Connection closed');
-      log('[WebSocket] Close code:', event.code);
-      log('[WebSocket] Close reason:', event.reason);
-      log('[WebSocket] Was clean:', event.wasClean);
-      log('[WebSocket] Session ID:', `****${sessionId.slice(-4)}`);
-      if (onDisconnected) onDisconnected();
-    };
-
-    ws.onmessage = async (event) => {
-      try {
-        const data = JSON.parse(event.data);
-
-        // Handle audio output
-        if (data.type === 'bidi_audio_stream' && data.audio) {
-          onAudioChunk(data.audio, data.format || 'pcm', data.sample_rate || 16000);
-        }
-
-        // Handle transcripts
-        if (data.type === 'bidi_transcript_stream') {
-          const role = data.role === 'user' ? 'user' : 'assistant';
-          const isFinal = data.is_final !== false;
-          onTranscript(data.text || '', isFinal, role);
-        }
-
-        // Handle text responses
-        if (data.type === 'bidi_text_response' && data.text) {
-          onTranscript(data.text, true, 'assistant');
-        }
-
-        // Handle interruptions
-        if (data.type === 'bidi_interruption') {
-          if (onInterruption) onInterruption(data.reason || 'interrupted');
-        }
-      } catch (err) {
-        console.error('[WebSocket] Error parsing message:', err);
-        console.error('[WebSocket] Session ID:', sessionId);
-      }
-    };
+  await new Promise<void>((resolve, reject) => {
+    ws.onopen = () => resolve();
+    ws.onerror = () => reject(new Error('Could not connect to the voice agent.'));
   });
-}
+  ws.onerror = () => console.error('[ws] connection error');
+  ws.onclose = (event) => {
+    log('[ws] closed', event.code, event.reason);
+    onClose(event);
+  };
 
-/**
- * Convert audio buffer to base64 PCM
- */
-export function audioToBase64(audioBuffer: AudioBuffer): string {
-  const channelData = audioBuffer.getChannelData(0);
-  const pcmData = new Int16Array(channelData.length);
-
-  for (let i = 0; i < channelData.length; i++) {
-    const s = Math.max(-1, Math.min(1, channelData[i]));
-    pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
-  }
-
-  return btoa(String.fromCharCode(...new Uint8Array(pcmData.buffer)));
-}
-
-/**
- * Convert base64 to audio blob
- */
-export function base64ToAudioBlob(base64Audio: string, mimeType: string): Blob {
-  const binaryString = atob(base64Audio);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return new Blob([bytes], { type: mimeType });
+  return {
+    sendAudio: (pcm) => send({ type: 'audio', audio: arrayBufferToBase64(pcm) }),
+    sendText: (text) => send({ type: 'text', text }),
+    close: () => ws.close(1000),
+    isOpen: () => ws.readyState === WebSocket.OPEN,
+    sessionId,
+  };
 }

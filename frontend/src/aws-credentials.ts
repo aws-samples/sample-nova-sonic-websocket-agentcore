@@ -14,8 +14,10 @@ const userPoolId = import.meta.env.VITE_USER_POOL_ID;
 const identityPoolId = import.meta.env.VITE_IDENTITY_POOL_ID;
 
 // Set to true to enable verbose credentials debug logging in the browser console
-const DEBUG = (import.meta as any).env.VITE_WS_DEBUG === 'true';
-const log = (...args: any[]) => DEBUG && console.log(...args);
+const DEBUG = import.meta.env.VITE_WS_DEBUG === 'true';
+const log = (...args: unknown[]) => {
+  if (DEBUG) console.log(...args);
+};
 
 export interface AWSCredentials {
   accessKeyId: string;
